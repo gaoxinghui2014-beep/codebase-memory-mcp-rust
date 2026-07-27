@@ -1,0 +1,15 @@
+# Project-local cargo config: route crates.io through the USTC sparse mirror.
+# The default github git index is unreachable from this host (TLS revocation
+# check offline); the USTC sparse index over plain HTTP works. The revocation
+# check is disabled because the local CA revocation server is offline.
+[source.crates-io]
+replace-with = "ustc"
+
+[source.ustc]
+registry = "sparse+http://mirrors.ustc.edu.cn/crates.io-index/"
+
+[net]
+git-fetch-with-cli = true
+
+[http]
+check-revoke = false

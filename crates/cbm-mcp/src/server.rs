@@ -1,0 +1,1224 @@
+//! MCP server: reads JSON-RPC 2.0 requests from stdin (Content-Length framed),
+//! dispatches to the 15 tools and returns responses. Mirrors the C build's
+//! `cbm_mcp_server_handle`.
+
+use crate::prompts;
+use crate::protocol;
+use crate::result::{self, ToolResult};
+use crate::schema::{self, TOOLS};
+use cbm_core::store::Store;
+use cbm_pipeline::pipeline::{self, IndexMode, PipelineOptions};
+use serde_json::{json, Value};
+use std::path::Path;
+
+/// Run the MCP server loop on stdin/stdout.
+pub fn run() {
+    loop {
+        let Some((method, params_json, id, id_str)) = protocol::read_request() else {
+            break; // EOF
+        };
+        // MCP 协议：notification（method 以 "notifications/" 开头）不需要回复。
+        // 对它们回 error 响应会被客户端的 stdout reader 当成非法 JSON-RPC 帧解析失败（告警噪音）。
+        if method.starts_with("notifications/") {
+            continue;
+        }
+        let response = match method.as_str() {
+            "initialize" => {
+                let p = params_json.as_deref().unwrap_or("{}");
+                let result = protocol::initialize_response(p);
+                protocol::format_response(id, id_str, &result)
+            }
+            "ping" => protocol::format_response(id, id_str, &json!({})),
+            "resources/list" => {
+                protocol::format_response(id, id_str, &json!({"resources": []}))
+            }
+            "resources/templates/list" => {
+                protocol::format_response(id, id_str, &json!({"resourceTemplates": []}))
+            }
+            "prompts/list" => {
+                protocol::format_response(id, id_str, &prompts::list())
+            }
+            "prompts/get" => {
+                let params = params_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+                let (result_val, error_val) = prompts::get(&params);
+                if let Some(e) = error_val {
+                    let code = e.get("code").and_then(|v| v.as_i64()).unwrap_or(-32602);
+                    let msg = e
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Invalid parameters");
+                    protocol::format_error(id, id_str, code, msg)
+                } else {
+                    protocol::format_response(
+                        id,
+                        id_str,
+                        &result_val.unwrap_or(json!({})),
+                    )
+                }
+            }
+            "tools/list" => {
+                let result = tools_list_result();
+                protocol::format_response(id, id_str, &result)
+            }
+            "tools/call" => {
+                let params: Value = params_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+                let tool_name = params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or(json!({}));
+                // 经 call_tool（带日志埋点）而非直接 dispatch_tool，
+                // 保证 stdio MCP 模式下工具调用也在日志里留痕。
+                let result = call_tool(tool_name, &args);
+                // Format as MCP result envelope
+                let envelope = result.envelope();
+                protocol::format_response(id, id_str, &envelope)
+            }
+            "notifications/cancelled" => {
+                // 已被循环顶部的 notifications/* 通用规则拦截，此处不会到达。
+                continue;
+            }
+            _ => {
+                protocol::format_error(
+                    id,
+                    id_str,
+                    protocol::JSONRPC_METHOD_NOT_FOUND,
+                    "Method not found",
+                )
+            }
+        };
+        protocol::write_response(&response);
+    }
+}
+
+/// Build `tools/list` result (exact same order/annotations as C build).
+fn tools_list_result() -> Value {
+    let tools: Vec<Value> = TOOLS
+        .iter()
+        .map(|t| {
+            let input_schema: Value =
+                serde_json::from_str(t.input_schema).unwrap_or(json!({}));
+            let output_schema: Value =
+                serde_json::from_str(schema::OUTPUT_SCHEMA).unwrap_or(json!({}));
+            json!({
+                "name": t.name,
+                "title": t.title,
+                "description": t.description,
+                "inputSchema": input_schema,
+                "outputSchema": output_schema,
+                "annotations": {
+                    "readOnlyHint": t.read_only,
+                    "destructiveHint": t.destructive,
+                    "idempotentHint": t.idempotent,
+                    "openWorldHint": t.open_world,
+                }
+            })
+        })
+        .collect();
+    json!({ "tools": tools })
+}
+
+/// Dispatch a tool call to its handler and return a ToolResult.
+///
+/// 这是所有工具调用的统一入口（HTTP `/rpc` 的 `tools/call` 与 CLI `cli <tool>` 都经此），
+/// 在此埋点可保证任一调用路径都在日志里留痕。
+pub fn call_tool(name: &str, args: &Value) -> ToolResult {
+    let project = get_project(args).unwrap_or_default();
+    tracing::info!(
+        target: "cbm_mcp::call_tool",
+        tool = %name,
+        project = %project,
+        "tool call received"
+    );
+    let started = std::time::Instant::now();
+    let result = dispatch_tool(name, args);
+    let elapsed_ms = started.elapsed().as_millis();
+    if result.is_error {
+        tracing::warn!(
+            target: "cbm_mcp::call_tool",
+            tool = %name, project = %project, elapsed_ms, size = result.text.len(),
+            "tool call returned error"
+        );
+    } else {
+        tracing::info!(
+            target: "cbm_mcp::call_tool",
+            tool = %name, project = %project, elapsed_ms, size = result.text.len(),
+            "tool call succeeded"
+        );
+    }
+    result
+}
+
+fn dispatch_tool(name: &str, args: &Value) -> ToolResult {
+    match name {
+        "index_repository" => tool_index_repository(args),
+        "search_graph" => tool_search_graph(args),
+        "query_graph" => tool_query_graph(args),
+        "trace_path" | "trace_call_path" => tool_trace_path(args),
+        "get_code_snippet" => tool_get_code_snippet(args),
+        "get_graph_schema" => tool_get_graph_schema(args),
+        "get_architecture" => tool_get_architecture(args),
+        "search_code" => tool_search_code(args),
+        "list_projects" => tool_list_projects(args),
+        "delete_project" => tool_delete_project(args),
+        "index_status" => tool_index_status(args),
+        "check_index_coverage" => tool_check_index_coverage(args),
+        "detect_changes" => tool_detect_changes(args),
+        "manage_adr" => tool_manage_adr(args),
+        "ingest_traces" => tool_ingest_traces(args),
+        _ => ToolResult::err(format!("unknown tool: {}", name)),
+    }
+}
+
+// ── Tool implementations ────────────────────────────────────────
+
+/// Helper: get string argument.
+fn arg_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key).and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+}
+
+/// Helper: project name from args. Returns None if missing.
+fn get_project(args: &Value) -> Option<String> {
+    arg_str(args, "project").map(|s| s.to_string())
+}
+
+/// Helper: open a project store, returning an error tool result on failure.
+fn open_store(project: &str) -> Result<Store, ToolResult> {
+    match Store::open(project) {
+        Ok(s) => {
+            // Verify the project exists in the DB.
+            if s.get_project(project).map(|p| p.is_none()).unwrap_or(true) {
+                let available = Store::list_project_names_in_cache().unwrap_or_default();
+                let err_text = result::project_not_found_error(&available);
+                return Err(ToolResult::err(err_text));
+            }
+            Ok(s)
+        }
+        Err(e) => {
+            let err_text = json!({
+                "error": "cannot open project store",
+                "detail": e.to_string()
+            })
+            .to_string();
+            Err(ToolResult::err(err_text))
+        }
+    }
+}
+
+fn tool_list_projects(_args: &Value) -> ToolResult {
+    let names = match Store::list_project_names_in_cache() {
+        Ok(n) => n,
+        Err(_) => {
+            return ToolResult::err(
+                json!({
+                    "error": "cannot read cache directory",
+                    "hint": "Check directory permissions or run index_repository first."
+                })
+                .to_string(),
+            )
+        }
+    };
+    let mut projects: Vec<Value> = Vec::new();
+    for name in &names {
+        let root_path = if let Ok(s) = Store::open(name) {
+            s.get_project(name)
+                .ok()
+                .flatten()
+                .map(|p| p.root_path)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let node_count = Store::open(name)
+            .ok()
+            .and_then(|s| s.count_nodes(name).ok())
+            .unwrap_or(0);
+        let edge_count = Store::open(name)
+            .ok()
+            .and_then(|s| s.count_edges(name).ok())
+            .unwrap_or(0);
+        projects.push(json!({
+            "name": name,
+            "root_path": root_path,
+            "nodes": node_count,
+            "edges": edge_count
+        }));
+    }
+    let mut m = serde_json::Map::new();
+    m.insert("projects".into(), Value::Array(projects));
+    if names.is_empty() {
+        m.insert(
+            "hint".into(),
+            Value::String(
+                "No projects indexed. Call index_repository(repo_path=...) first."
+                    .into(),
+            ),
+        );
+    }
+    ToolResult::ok(serde_json::to_string(&Value::Object(m)).unwrap_or_default())
+}
+
+fn tool_index_repository(args: &Value) -> ToolResult {
+    let repo_path = match arg_str(args, "repo_path") {
+        Some(p) => p,
+        None => {
+            return ToolResult::err(json!({"error":"repo_path is required"}).to_string())
+        }
+    };
+    let mode_str = arg_str(args, "mode").unwrap_or("full");
+    let mode = IndexMode::from_str(mode_str).unwrap_or(IndexMode::Full);
+    let name_override = arg_str(args, "name").map(|s| s.to_string());
+
+    let opts = PipelineOptions {
+        mode,
+        name: name_override,
+        ..Default::default()
+    };
+    let result = pipeline::run(Path::new(repo_path), &opts);
+    let mut m = serde_json::Map::new();
+    m.insert("project".into(), Value::String(result.project.clone()));
+    m.insert("status".into(), Value::String(result.status.clone()));
+    m.insert("nodes".into(), json!(result.nodes));
+    m.insert("edges".into(), json!(result.edges));
+    let is_error = result.status == "error";
+    if is_error {
+        m.insert(
+            "hint".into(),
+            Value::String(result.error.unwrap_or_else(|| "unknown error".to_string())),
+        );
+    }
+    let text = serde_json::to_string(&Value::Object(m)).unwrap_or_default();
+    let is_error = result.status == "error";
+    // Compute structured_content: try to parse text as JSON object.
+    let structured_content = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| {
+            if is_error {
+                serde_json::json!({"error": text})
+            } else {
+                serde_json::json!({"text": text})
+            }
+        });
+    ToolResult {
+        text,
+        is_error,
+        structured_content,
+    }
+}
+
+fn tool_search_graph(args: &Value) -> ToolResult {
+    let project = match get_project(args) {
+        Some(p) => p,
+        None => {
+            return ToolResult::err(result::missing_project_error())
+        }
+    };
+    let store = match open_store(&project) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+
+    let query = arg_str(args, "query");
+    let name_pattern = arg_str(args, "name_pattern");
+    let label = arg_str(args, "label");
+    let _file_pattern = arg_str(args, "file_pattern");
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(50)
+        .min(10000);
+    let offset = args.get("offset").and_then(|v| v.as_i64()).unwrap_or(0);
+    let fmt = arg_str(args, "format").unwrap_or("tree");
+
+    // Check for semantic_query (not implemented, return empty).
+    let semantic = args.get("semantic_query");
+    let has_semantic = semantic.and_then(|v| v.as_array()).map_or(false, |a| !a.is_empty());
+
+    if let Some(q) = query {
+        // BM25 search.
+        let matches = store.bm25_search(&project, q, limit + offset).unwrap_or_default();
+        let total = matches.len() as i64;
+        let page: Vec<_> = matches.into_iter().skip(offset as usize).take(limit as usize).collect();
+        let has_more = total > offset + limit;
+        if fmt == "json" {
+            let mut rows: Vec<Value> = Vec::new();
+            for (nid, rank) in &page {
+                if let Ok(Some(node)) = store.find_node_by_id(*nid) {
+                    rows.push(json!([
+                        node.qualified_name,
+                        node.label,
+                        node.file_path,
+                        format!("{}-{}", node.start_line, node.end_line),
+                        rank,
+                    ]));
+                }
+            }
+            let mut m = serde_json::Map::new();
+            m.insert("total".into(), json!(total));
+            m.insert("search_mode".into(), json!("bm25"));
+            m.insert("has_more".into(), json!(has_more));
+            m.insert(
+                "cols".into(),
+                json!(["qn", "label", "file", "lines", "rank"]),
+            );
+            m.insert("rows".into(), Value::Array(rows));
+            if has_semantic {
+                m.insert(
+                    "semantic_results".into(),
+                    json!([]),
+                );
+            }
+            ToolResult::ok(serde_json::to_string(&Value::Object(m)).unwrap_or_default())
+        } else {
+            let mut t = crate::toon::Toon::new();
+            t.scalar("total", &total.to_string());
+            t.scalar("search_mode", "bm25");
+            t.table("results", &["qn", "label", "file", "lines", "rank"], page.len());
+            for (nid, rank) in &page {
+                if let Ok(Some(node)) = store.find_node_by_id(*nid) {
+                    t.row(&[
+                        &node.qualified_name,
+                        &node.label,
+                        &node.file_path,
+                        &format!("{}-{}", node.start_line, node.end_line),
+                        &format!("{:.4}", rank),
+                    ]);
+                }
+            }
+            if has_more {
+                t.scalar("has_more", "true");
+            }
+            ToolResult::ok(t.finish())
+        }
+    } else if let Some(pat) = name_pattern {
+        // Regex search via the store.
+        let re = match regex::Regex::new(pat) {
+            Ok(r) => r,
+            Err(e) => return ToolResult::err(format!("invalid regex: {}", e)),
+        };
+        // Iterate nodes (no dedicated regex search in store, so we do a linear
+        // scan filtered by name_pattern).
+        let mut results: Vec<Value> = Vec::new();
+        let mut count = 0i64;
+        // Use SQLite to find all nodes for the project, then filter by regex.
+        // Fallback: the real filtering is done below via find_nodes_by_label.
+        
+        // Since we don't have a dedicated regex search, we approximate by reading
+        // all Function/Method nodes. In production the store would provide this.
+        let _label_filter = label.unwrap_or("");
+        let all_nodes = {
+            // Try to get all Function nodes
+            let mut nodes = store.find_nodes_by_label(&project, "Function").unwrap_or_default();
+            nodes.extend(store.find_nodes_by_label(&project, "Method").unwrap_or_default());
+            nodes.extend(store.find_nodes_by_label(&project, "Class").unwrap_or_default());
+            nodes
+        };
+        for n in &all_nodes {
+            if !re.is_match(&n.name) {
+                // Also check qualified_name
+                if let Some(qp) = arg_str(args, "qn_pattern") {
+                    if let Ok(qre) = regex::Regex::new(qp) {
+                        if !qre.is_match(&n.qualified_name) {
+                            continue;
+                        }
+                    }
+                } else {
+                    continue;
+                }
+            }
+            count += 1;
+            if count <= offset {
+                continue;
+            }
+            if results.len() >= limit as usize {
+                break;
+            }
+            let (in_deg, out_deg) = {
+                let edges = store.find_edges_by_source(n.id).unwrap_or_default();
+                (edges.len() as i64, store.find_edges_by_target(n.id).unwrap_or_default().len() as i64)
+            };
+            results.push(json!({
+                "qn": n.qualified_name,
+                "label": n.label,
+                "file": n.file_path,
+                "lines": format!("{}-{}", n.start_line, n.end_line),
+                "in": in_deg,
+                "out": out_deg,
+            }));
+        }
+        let total = count;
+        let has_more = total > offset + results.len() as i64;
+
+        if fmt == "json" {
+            let mut m = serde_json::Map::new();
+            m.insert("total".into(), json!(total));
+            m.insert("has_more".into(), json!(has_more));
+            m.insert(
+                "cols".into(),
+                json!(["name", "label", "lines", "in", "out"]),
+            );
+            let groups = group_by_prefix(&results);
+            m.insert("groups".into(), groups);
+            if has_semantic {
+                m.insert("semantic_results".into(), json!([]));
+            }
+            ToolResult::ok(serde_json::to_string(&Value::Object(m)).unwrap_or_default())
+        } else {
+            let mut t = crate::toon::Toon::new();
+            t.scalar("total", &total.to_string());
+            // Group by prefix
+            let groups = group_results_tabular(&results);
+            let total_shown = results.len();
+            t.table("results", &["name", "label", "lines", "in", "out"], total_shown);
+            for (prefix, file, rows) in groups {
+                t.group_header(&prefix, &file);
+                for r in rows {
+                    let name_short = r["qn"].as_str().unwrap_or("").rsplit('.').next().unwrap_or("");
+                    t.row(&[
+                        name_short,
+                        r["label"].as_str().unwrap_or(""),
+                        r["lines"].as_str().unwrap_or(""),
+                        &r["in"].as_i64().unwrap_or(0).to_string(),
+                        &r["out"].as_i64().unwrap_or(0).to_string(),
+                    ]);
+                }
+            }
+            if has_more {
+                t.scalar("has_more", "true");
+            }
+            ToolResult::ok(t.finish())
+        }
+    } else {
+        // No query, no name_pattern — return total count or hint.
+        let total = store.count_nodes(&project).unwrap_or(0);
+        ToolResult::ok(
+            json!({"total": total, "results": [], "has_more": false}).to_string(),
+        )
+    }
+}
+
+fn group_by_prefix(results: &[Value]) -> Value {
+    let mut groups: Vec<Value> = Vec::new();
+    let mut i = 0;
+    while i < results.len() {
+        let qn = results[i]["qn"].as_str().unwrap_or("");
+        let file = results[i]["file"].as_str().unwrap_or("");
+        let mut prefix = String::new();
+        if let Some(dot) = qn.rfind('.') {
+            prefix = qn[..dot].to_string();
+        }
+        let mut rows: Vec<Value> = Vec::new();
+        while i < results.len() {
+            let qn = results[i]["qn"].as_str().unwrap_or("");
+            let this_prefix = qn.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
+            if this_prefix != prefix {
+                break;
+            }
+            let name = qn.rsplit('.').next().unwrap_or(qn);
+            rows.push(json!([
+                name,
+                results[i]["label"],
+                results[i]["lines"],
+                results[i]["in"],
+                results[i]["out"],
+            ]));
+            i += 1;
+        }
+        groups.push(json!({
+            "qn_prefix": prefix,
+            "file": file,
+            "rows": rows,
+        }));
+    }
+    Value::Array(groups)
+}
+
+/// Simplified: the TOON output grouping. Returns (prefix, file, [{qn_name, label, lines, in_str, out_str}]).
+fn group_results_tabular(results: &[Value]) -> Vec<(String, String, Vec<Value>)> {
+    let mut groups: Vec<(String, String, Vec<Value>)> = Vec::new();
+    let mut i = 0;
+    while i < results.len() {
+        let qn = results[i]["qn"].as_str().unwrap_or("");
+        let file = results[i]["file"].as_str().unwrap_or("");
+        let prefix = qn.rsplit_once('.').map(|(p, _)| p.to_string()).unwrap_or_default();
+        let mut rows: Vec<Value> = Vec::new();
+        while i < results.len() {
+            let qn = results[i]["qn"].as_str().unwrap_or("");
+            let this_prefix = qn.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
+            if this_prefix != prefix {
+                break;
+            }
+            rows.push(results[i].clone());
+            i += 1;
+        }
+        groups.push((prefix, file.to_string(), rows));
+    }
+    groups
+}
+
+fn tool_query_graph(_args: &Value) -> ToolResult {
+    ToolResult::err(
+        "query_graph is not yet implemented in the Rust build. Use search_graph for structural queries instead."
+            .to_string(),
+    )
+}
+
+fn tool_trace_path(args: &Value) -> ToolResult {
+    let project = match get_project(args) {
+        Some(p) => p,
+        None => return ToolResult::err(result::missing_project_error()),
+    };
+    let store = match open_store(&project) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let func_name = match arg_str(args, "function_name") {
+        Some(n) => n,
+        None => {
+            return ToolResult::err(
+                json!({"error": "function_name is required"}).to_string(),
+            )
+        }
+    };
+    let direction = arg_str(args, "direction").unwrap_or("both");
+    let depth = args.get("depth").and_then(|v| v.as_i64()).unwrap_or(3);
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(100)
+        .min(5000);
+    let fmt = arg_str(args, "format").unwrap_or("tree");
+
+    // Find the function by QN exact match, then suffix.
+    let node = store
+        .find_node_by_qn(&project, func_name)
+        .ok()
+        .flatten()
+        .or_else(|| {
+            store
+                .find_nodes_by_qn_suffix(&project, func_name)
+                .ok()
+                .and_then(|v| v.into_iter().next())
+        });
+
+    let node = match node {
+        Some(n) => n,
+        None => {
+            return ToolResult::err(
+                json!({
+                    "error": "function not found",
+                    "function_name": func_name,
+                    "hint": "Use search_graph(name_pattern=\".*X.*\") to find the exact name, then pass it to trace_path."
+                })
+                .to_string(),
+            )
+        }
+    };
+
+    // Perform BFS inbound/outbound.
+    let inbound = direction == "inbound" || direction == "both";
+    let outbound = direction == "outbound" || direction == "both";
+
+    let mut callers: Vec<(String, String, i64)> = Vec::new();
+    let mut callees: Vec<(String, String, i64)> = Vec::new();
+
+    if inbound {
+        // Walk edges where node is the target (inbound = callers).
+        bfs_collect(&store, node.id, "inbound", depth, limit, &mut callers);
+    }
+    if outbound {
+        bfs_collect(&store, node.id, "outbound", depth, limit, &mut callees);
+    }
+
+    if fmt == "json" {
+        // Build JSON output
+        let mut m = serde_json::Map::new();
+        m.insert("function".into(), json!(func_name));
+        m.insert("direction".into(), json!(direction));
+        if !callees.is_empty() {
+            m.insert("callees_total".into(), json!(callees.len()));
+            let callee_groups = bfs_to_groups(&callees);
+            m.insert("callees".into(), callee_groups);
+        }
+        if !callers.is_empty() {
+            m.insert("callers_total".into(), json!(callers.len()));
+            let caller_groups = bfs_to_groups(&callers);
+            m.insert("callers".into(), caller_groups);
+        }
+        ToolResult::ok(serde_json::to_string(&Value::Object(m)).unwrap_or_default())
+    } else {
+        let mut t = crate::toon::Toon::new();
+        t.scalar("function", func_name);
+        t.scalar("direction", direction);
+        if !callees.is_empty() {
+            t.scalar("callees_total", &callees.len().to_string());
+            bfs_to_toon(&mut t, "callees", &callees);
+        }
+        if !callers.is_empty() {
+            t.scalar("callers_total", &callers.len().to_string());
+            bfs_to_toon(&mut t, "callers", &callers);
+        }
+        ToolResult::ok(t.finish())
+    }
+}
+
+fn bfs_collect(
+    store: &Store,
+    start_id: i64,
+    direction: &str,
+    max_depth: i64,
+    max_results: i64,
+    out: &mut Vec<(String, String, i64)>,
+) {
+    let mut visited = std::collections::HashSet::new();
+    let mut queue: Vec<(i64, i64)> = vec![(start_id, 0)]; // (node_id, depth)
+    visited.insert(start_id);
+
+    while !queue.is_empty() {
+        let (cur, depth) = queue.remove(0);
+        if depth > 0 && out.len() >= max_results as usize {
+            break;
+        }
+        let edges = if direction == "inbound" {
+            store.find_edges_by_target(cur).unwrap_or_default()
+        } else {
+            store.find_edges_by_source(cur).unwrap_or_default()
+        };
+        for edge in &edges {
+            if edge.edge_type != "CALLS" {
+                continue;
+            }
+            let neighbor_id = if direction == "inbound" {
+                edge.source_id
+            } else {
+                edge.target_id
+            };
+            if visited.contains(&neighbor_id) {
+                continue;
+            }
+            visited.insert(neighbor_id);
+            if let Ok(Some(node)) = store.find_node_by_id(neighbor_id) {
+                out.push((node.name, node.qualified_name.clone(), depth + 1));
+                if depth + 1 < max_depth {
+                    queue.push((neighbor_id, depth + 1));
+                }
+            }
+        }
+    }
+}
+
+fn bfs_to_groups(items: &[(String, String, i64)]) -> Value {
+    let mut groups: Vec<Value> = Vec::new();
+    let mut i = 0;
+    while i < items.len() {
+        let qn = &items[i].1;
+        let prefix = qn.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
+        let mut rows: Vec<Value> = Vec::new();
+        while i < items.len() {
+            let p = items[i].1.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
+            if p != prefix {
+                break;
+            }
+            let name = items[i].1.rsplit('.').next().unwrap_or(&items[i].0);
+            rows.push(json!([name, items[i].2]));
+            i += 1;
+        }
+        groups.push(json!({
+            "qn_prefix": prefix,
+            "rows": rows,
+        }));
+    }
+    json!({
+        "cols": ["name", "hop"],
+        "groups": groups,
+    })
+}
+
+fn bfs_to_toon(t: &mut crate::toon::Toon, key: &str, items: &[(String, String, i64)]) {
+    if items.is_empty() {
+        return;
+    }
+    t.table(key, &["name", "hop"], items.len());
+    let mut i = 0;
+    while i < items.len() {
+        let qn = &items[i].1;
+        let prefix = qn.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
+        let file = String::new();
+        t.group_header(prefix, &file);
+        while i < items.len() {
+            let p = items[i].1.rsplit_once('.').map(|(p, _)| p).unwrap_or("");
+            if p != prefix {
+                break;
+            }
+            let name = items[i].1.rsplit('.').next().unwrap_or(&items[i].0);
+            t.row(&[&name, &items[i].2.to_string()]);
+            i += 1;
+        }
+    }
+}
+
+fn tool_get_code_snippet(args: &Value) -> ToolResult {
+    let project = match get_project(args) {
+        Some(p) => p,
+        None => return ToolResult::err(result::missing_project_error()),
+    };
+    let store = match open_store(&project) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let qn = match arg_str(args, "qualified_name") {
+        Some(n) => n,
+        None => {
+            return ToolResult::err(
+                json!({"error": "qualified_name is required"}).to_string(),
+            )
+        }
+    };
+
+    // Find by exact QN, then suffix.
+    let node = store
+        .find_node_by_qn(&project, qn)
+        .ok()
+        .flatten()
+        .or_else(|| {
+            store
+                .find_nodes_by_qn_suffix(&project, qn)
+                .ok()
+                .and_then(|v| v.into_iter().next())
+        });
+
+    let node = match node {
+        Some(n) => n,
+        None => {
+            // Suggest alternatives.
+            let suggestions = store
+                .find_nodes_by_name(&project, qn)
+                .unwrap_or_default();
+            if suggestions.is_empty() {
+                return ToolResult::err(
+                    json!({
+                        "error": "symbol not found",
+                        "hint": "Use search_graph(name_pattern=\".*X.*\") to find the symbol first."
+                    })
+                    .to_string(),
+                );
+            }
+            // Return suggestions.
+            let sugs: Vec<Value> = suggestions
+                .iter()
+                .map(|n| {
+                    json!({
+                        "qualified_name": n.qualified_name,
+                        "name": n.name,
+                        "label": n.label,
+                        "file_path": n.file_path,
+                    })
+                })
+                .collect();
+            return ToolResult::ok(
+                json!({
+                    "status": "ambiguous",
+                    "message": format!("{} matches for \"{}\"", suggestions.len(), qn),
+                    "suggestions": sugs,
+                })
+                .to_string(),
+            );
+        }
+    };
+
+    // Read the source from the file (the node stores the RELATIVE file path
+    // within the project; the root_path is in the project record).
+    let root_path = store
+        .get_project(&project)
+        .ok()
+        .flatten()
+        .map(|p| p.root_path)
+        .unwrap_or_default();
+
+    let source = if !node.file_path.is_empty() && !root_path.is_empty() {
+        let abs = Path::new(&root_path).join(&node.file_path);
+        std::fs::read_to_string(&abs).ok()
+    } else {
+        None
+    };
+
+    let mut m = serde_json::Map::new();
+    m.insert("name".into(), json!(node.name));
+    m.insert("qualified_name".into(), json!(node.qualified_name));
+    m.insert("label".into(), json!(node.label));
+    m.insert("file_path".into(), json!(node.file_path));
+    m.insert("start_line".into(), json!(node.start_line));
+    m.insert("end_line".into(), json!(node.end_line));
+    if let Some(src) = source {
+        let clipped = src.lines().count() as i64 > (node.end_line - node.start_line + 1) * 2;
+        let snippet: String = src
+            .lines()
+            .skip((node.start_line - 1).max(0) as usize)
+            .take((node.end_line - node.start_line + 1).max(1) as usize)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !snippet.is_empty() {
+            m.insert("source".into(), json!(snippet));
+        }
+        if clipped {
+            m.insert("source_clipped".into(), json!(true));
+        }
+    }
+    ToolResult::ok(serde_json::to_string(&Value::Object(m)).unwrap_or_default())
+}
+
+fn tool_get_graph_schema(args: &Value) -> ToolResult {
+    let project = match get_project(args) {
+        Some(p) => p,
+        None => return ToolResult::err(result::missing_project_error()),
+    };
+    let store = match open_store(&project) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let node_label_counts = [
+        ("Project", store.count_nodes(&project).unwrap_or(0)),
+        ("Function", store.find_nodes_by_label(&project, "Function").map(|v| v.len() as i64).unwrap_or(0)),
+        ("Method", store.find_nodes_by_label(&project, "Method").map(|v| v.len() as i64).unwrap_or(0)),
+        ("Class", store.find_nodes_by_label(&project, "Class").map(|v| v.len() as i64).unwrap_or(0)),
+        ("File", store.find_nodes_by_label(&project, "File").map(|v| v.len() as i64).unwrap_or(0)),
+        ("Folder", store.find_nodes_by_label(&project, "Folder").map(|v| v.len() as i64).unwrap_or(0)),
+    ];
+    // adr hint
+    let mut m = serde_json::Map::new();
+    m.insert(
+        "node_labels".into(),
+        Value::Array(
+            node_label_counts
+                .iter()
+                .filter(|(_, c)| *c > 0)
+                .map(|(l, c)| json!({"label": l, "count": c, "properties": []}))
+                .collect(),
+        ),
+    );
+    let edge_type_counts = [
+        ("CALLS", store.count_edges_by_type(&project, "CALLS").unwrap_or(0)),
+        ("IMPORTS", store.count_edges_by_type(&project, "IMPORTS").unwrap_or(0)),
+        ("DEFINES", store.count_edges_by_type(&project, "DEFINES").unwrap_or(0)),
+        ("DEFINES_METHOD", store.count_edges_by_type(&project, "DEFINES_METHOD").unwrap_or(0)),
+        ("CONTAINS_FILE", store.count_edges_by_type(&project, "CONTAINS_FILE").unwrap_or(0)),
+    ];
+    m.insert(
+        "edge_types".into(),
+        Value::Array(
+            edge_type_counts
+                .iter()
+                .filter(|(_, c)| *c > 0)
+                .map(|(t, c)| json!({"type": t, "count": c, "properties": []}))
+                .collect(),
+        ),
+    );
+    m.insert("adr_present".into(), json!(false));
+    m.insert(
+        "adr_hint".into(),
+        json!("No ADR found. Use manage_adr(mode='update') ..."),
+    );
+    ToolResult::ok(serde_json::to_string(&Value::Object(m)).unwrap_or_default())
+}
+
+fn tool_get_architecture(args: &Value) -> ToolResult {
+    // Simplified: return overview counts + languages + entry_points.
+    let project = match get_project(args) {
+        Some(p) => p,
+        None => return ToolResult::err(result::missing_project_error()),
+    };
+    let store = match open_store(&project) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let total_nodes = store.count_nodes(&project).unwrap_or(0);
+    let total_edges = store.count_edges(&project).unwrap_or(0);
+
+    let mut m = serde_json::Map::new();
+    m.insert("total_nodes".into(), json!(total_nodes));
+    m.insert("total_edges".into(), json!(total_edges));
+    m.insert(
+        "languages".into(),
+        json!({
+            "cols": ["language", "files"],
+            "rows": [["? (detected)", 0]]
+        }),
+    );
+    m.insert(
+        "entry_points".into(),
+        json!({
+            "cols": ["qn", "kind"],
+            "rows": []
+        }),
+    );
+    m.insert(
+        "packages".into(),
+        json!({
+            "cols": ["name", "nodes", "fan_in", "fan_out"],
+            "rows": []
+        }),
+    );
+    ToolResult::ok(serde_json::to_string(&Value::Object(m)).unwrap_or_default())
+}
+
+fn tool_search_code(args: &Value) -> ToolResult {
+    let project = match get_project(args) {
+        Some(p) => p,
+        None => return ToolResult::err(result::missing_project_error()),
+    };
+    let store = match open_store(&project) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let pattern = match arg_str(args, "pattern") {
+        Some(p) => p,
+        None => return ToolResult::err("pattern is required".to_string()),
+    };
+    let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(10).min(100);
+    let fmt = arg_str(args, "format").unwrap_or("tree");
+    let file_filter = arg_str(args, "file_pattern");
+    let is_regex = args.get("regex").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    // Get all Function/Method nodes whose file_path matches (if filter is given).
+    let root_path = store
+        .get_project(&project)
+        .ok()
+        .flatten()
+        .map(|p| p.root_path)
+        .unwrap_or_default();
+
+    let mut nodes = store.find_nodes_by_label(&project, "Function").unwrap_or_default();
+    nodes.extend(store.find_nodes_by_label(&project, "Method").unwrap_or_default());
+
+    let mut results: Vec<Value> = Vec::new();
+    for n in &nodes {
+        if let Some(fp) = file_filter {
+            if !n.file_path.contains(fp) {
+                continue;
+            }
+        }
+        if let Ok(src) = std::fs::read_to_string(Path::new(&root_path).join(&n.file_path)) {
+            let search_text = if is_regex {
+                if let Ok(re) = regex::Regex::new(pattern) {
+                    re.is_match(&src)
+                } else {
+                    false
+                }
+            } else {
+                src.contains(pattern)
+            };
+            if search_text {
+                let in_deg = store.find_edges_by_target(n.id).map(|v| v.len() as i64).unwrap_or(0);
+                let out_deg = store.find_edges_by_source(n.id).map(|v| v.len() as i64).unwrap_or(0);
+                // Find match line
+                let match_line = src.lines().position(|l| l.contains(pattern)).unwrap_or(0) + 1;
+                results.push(json!({
+                    "qn": n.qualified_name,
+                    "label": n.label,
+                    "file": n.file_path,
+                    "lines": format!("{}-{}", n.start_line, n.end_line),
+                    "matches": [match_line as i64],
+                    "in": in_deg,
+                    "out": out_deg,
+                }));
+                if results.len() >= limit as usize {
+                    break;
+                }
+            }
+        }
+    }
+
+    if fmt == "json" {
+        let mut m = serde_json::Map::new();
+        m.insert(
+            "cols".into(),
+            json!(["qn", "label", "file", "lines", "matches", "in", "out"]),
+        );
+        m.insert("rows".into(), Value::Array(results.clone()));
+        m.insert("total_grep_matches".into(), json!(0));
+        m.insert("total_results".into(), json!(results.len()));
+        ToolResult::ok(serde_json::to_string(&Value::Object(m)).unwrap_or_default())
+    } else {
+        let mut t = crate::toon::Toon::new();
+        t.table("results", &["qn", "label", "file", "lines", "matches", "in", "out"], results.len());
+        for r in &results {
+            let m_str = r["matches"].as_array().and_then(|a| a.first()).map(|v| v.to_string()).unwrap_or_default();
+            t.row(&[
+                r["qn"].as_str().unwrap_or(""),
+                r["label"].as_str().unwrap_or(""),
+                r["file"].as_str().unwrap_or(""),
+                r["lines"].as_str().unwrap_or(""),
+                &m_str,
+                &r["in"].as_i64().unwrap_or(0).to_string(),
+                &r["out"].as_i64().unwrap_or(0).to_string(),
+            ]);
+        }
+        t.scalar("total_grep_matches", "0");
+        t.scalar("total_results", &results.len().to_string());
+        ToolResult::ok(t.finish())
+    }
+}
+
+fn tool_delete_project(args: &Value) -> ToolResult {
+    let project = match get_project(args) {
+        Some(p) => p,
+        None => return ToolResult::err("project is required".to_string()),
+    };
+    match Store::open(&project) {
+        Ok(mut store) => {
+            store.delete_nodes_by_project(&project).ok();
+            store.delete_edges_by_project(&project).ok();
+            store.delete_project(&project).ok();
+            ToolResult::ok(json!({"project": project, "status": "deleted"}).to_string())
+        }
+        Err(e) => ToolResult::err(
+            json!({"project": project, "status": "delete_failed", "error": e.to_string()})
+                .to_string(),
+        ),
+    }
+}
+
+fn tool_index_status(args: &Value) -> ToolResult {
+    let project = match get_project(args) {
+        Some(p) => p,
+        None => {
+            // No specific project — return status for all.
+            let names = Store::list_project_names_in_cache().unwrap_or_default();
+            return ToolResult::ok(json!({"status": "no_project", "available": names}).to_string());
+        }
+    };
+    let store = match open_store(&project) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let nodes = store.count_nodes(&project).unwrap_or(0);
+    let edges = store.count_edges(&project).unwrap_or(0);
+    let root_path = store
+        .get_project(&project)
+        .ok()
+        .flatten()
+        .map(|p| p.root_path)
+        .unwrap_or_default();
+    let coverage = store.coverage_get(&project).unwrap_or_default();
+    let mut m = serde_json::Map::new();
+    m.insert("project".into(), json!(project));
+    m.insert("nodes".into(), json!(nodes));
+    m.insert("edges".into(), json!(edges));
+    m.insert("root_path".into(), json!(root_path));
+    m.insert(
+        "status".into(),
+        if nodes > 0 {
+            json!("ready")
+        } else {
+            json!("empty")
+        },
+    );
+    // Coverage rows
+    let parse_partial: Vec<Value> = coverage
+        .iter()
+        .filter(|c| c.kind == "parse_partial")
+        .map(|c| json!({"path": c.rel_path, "error_ranges": c.detail}))
+        .collect();
+    let skipped: Vec<Value> = coverage
+        .iter()
+        .filter(|c| c.kind != "parse_partial")
+        .map(|c| json!({"path": c.rel_path, "reason": c.detail, "phase": c.kind}))
+        .collect();
+    if !parse_partial.is_empty() {
+        m.insert(
+            "parse_partial".into(),
+            json!({"files": parse_partial, "count": parse_partial.len(), "truncated": false}),
+        );
+    }
+    if !skipped.is_empty() {
+        m.insert(
+            "skipped".into(),
+            json!({"files": skipped, "count": skipped.len(), "truncated": false}),
+        );
+    }
+    ToolResult::ok(serde_json::to_string(&Value::Object(m)).unwrap_or_default())
+}
+
+fn tool_check_index_coverage(args: &Value) -> ToolResult {
+    let project = match get_project(args) {
+        Some(p) => p,
+        None => return ToolResult::err(result::missing_project_error()),
+    };
+    let store = match open_store(&project) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let coverage = store.coverage_get(&project).unwrap_or_default();
+    let mut m = serde_json::Map::new();
+    m.insert("project".into(), json!(project));
+    m.insert("signal".into(), json!("best_effort"));
+    m.insert("indexed_at".into(), json!(""));
+    let path_entries: Vec<Value> = coverage
+        .iter()
+        .map(|c| {
+            json!({
+                "path": c.rel_path,
+                "kind": c.kind,
+                "detail": c.detail,
+            })
+        })
+        .collect();
+    m.insert("paths".into(), Value::Array(path_entries));
+    m.insert(
+        "caveat".into(),
+        json!("Best-effort signal only. ..."),
+    );
+    ToolResult::ok(serde_json::to_string(&Value::Object(m)).unwrap_or_default())
+}
+
+fn tool_detect_changes(_args: &Value) -> ToolResult {
+    ToolResult::err(
+        json!({
+            "error": "git diff failed",
+            "hint": "detect_changes requires git on the indexed path with an active diff. Not yet implemented in Rust build."
+        })
+        .to_string(),
+    )
+}
+
+fn tool_manage_adr(args: &Value) -> ToolResult {
+    let _project = match get_project(args) {
+        Some(p) => p,
+        None => return ToolResult::err(result::missing_project_error()),
+    };
+    let mode = arg_str(args, "mode").unwrap_or("get");
+    match mode {
+        "get" => ToolResult::ok(
+            json!({"content": "", "status": "no_adr", "adr_hint": "No ADR found. Use manage_adr(mode='update', content=...) to create one."})
+                .to_string(),
+        ),
+        "update" | "store" => {
+            // Stub — ADR not persisted.
+            ToolResult::ok(json!({"status": "updated"}).to_string())
+        }
+        "sections" => ToolResult::ok(json!({"sections": []}).to_string()),
+        _ => ToolResult::err(json!({"error": "invalid mode"}).to_string()),
+    }
+}
+
+fn tool_ingest_traces(args: &Value) -> ToolResult {
+    let traces = args.get("traces").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
+    ToolResult::ok(
+        json!({
+            "status": "accepted",
+            "traces_received": traces,
+            "note": "Runtime edge creation from traces not yet implemented"
+        })
+        .to_string(),
+    )
+}

@@ -1,0 +1,29 @@
+[package]
+name = "cbm-pipeline"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+cbm-core = { path = "../cbm-core" }
+# tree-sitter runtime + grammar crates. Versions chosen for ABI compatibility:
+# the 0.23.x grammar crates target the 0.23–0.25 runtime family.
+tree-sitter = "0.25"
+tree-sitter-language = "0.1"
+tree-sitter-python = "0.23"
+tree-sitter-javascript = "0.23"
+tree-sitter-typescript = "0.23"
+tree-sitter-java = "0.23"
+tree-sitter-go = "0.23"
+tree-sitter-c = "0.24"
+tree-sitter-cpp = "0.23"
+tree-sitter-rust = "0.24"
+tree-sitter-c-sharp = "0.23"
+regex.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"

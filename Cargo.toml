@@ -1,0 +1,85 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cbm-core",
+    "crates/cbm-pipeline",
+    "crates/cbm-mcp",
+    "crates/cbm-http",
+    "crates/cbm-cli",
+]
+
+[package]
+name = "codebase-memory-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "codebase-memory-mcp"
+path = "src/main.rs"
+
+[dependencies]
+cbm-core = { path = "crates/cbm-core" }
+cbm-pipeline = { path = "crates/cbm-pipeline" }
+cbm-mcp = { path = "crates/cbm-mcp" }
+cbm-http = { path = "crates/cbm-http", optional = true }
+cbm-cli = { path = "crates/cbm-cli" }
+anyhow.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-appender.workspace = true
+
+[features]
+default = ["ui"]
+ui = ["dep:cbm-http"]
+
+[workspace.package]
+version = "0.8.1"
+edition = "2021"
+rust-version = "1.74"
+license = "MIT"
+authors = ["DeusData"]
+description = "Codebase knowledge graph MCP server (Rust port of codebase-memory-mcp)"
+repository = "https://github.com/DeusData/codebase-memory-mcp"
+
+[workspace.dependencies]
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+# SQLite (bundled so FTS5 + generated columns always work, no system dep)
+rusqlite = { version = "0.32", features = ["bundled"] }
+# Tree-sitter
+tree-sitter = "0.25"
+tree-sitter-language = "0.1"
+# Regex
+regex = "1"
+# Errors
+anyhow = "1"
+thiserror = "1"
+# Logging
+log = "0.4"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2"
+# API docs (OpenAPI + Scalar UI)
+utoipa = { version = "5", features = ["axum_extras"] }
+# HTTP UI server
+axum = { version = "0.7", features = ["json"] }
+tokio = { version = "1", features = ["rt", "macros", "net", "time", "io-util"] }
+tower-http = { version = "0.5", features = ["fs", "cors"] }
+mime_guess = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[profile.dev]
+opt-level = 1

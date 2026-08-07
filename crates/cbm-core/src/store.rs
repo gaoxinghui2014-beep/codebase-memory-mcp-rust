@@ -132,6 +132,11 @@ CREATE TABLE IF NOT EXISTS index_coverage_meta (
   coverage_version INTEGER NOT NULL DEFAULT 1,
   hash_records_complete INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS adr (
+  project TEXT PRIMARY KEY REFERENCES projects(name) ON DELETE CASCADE,
+  content TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT ''
+);
 "#;
 
 pub const INDEX_DDL: &str = r#"
@@ -350,6 +355,45 @@ impl Store {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// The project's Architecture Decision Record, if any:
+    /// `(content, updated_at)`. `None` when the ADR table is absent (legacy
+    /// DBs created before this feature) or the project has no ADR yet.
+    pub fn get_adr(&self, project: &str) -> Result<Option<(String, String)>> {
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT content, updated_at FROM adr WHERE project = ?1")
+        else {
+            // Legacy DB without the adr table (read-only handles never run
+            // init_schema) — treat as "no ADR".
+            return Ok(None);
+        };
+        let mut rows = stmt.query(params![project])?;
+        if let Some(r) = rows.next()? {
+            Ok(Some((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+            )))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Upsert the project's ADR. Empty content deletes the record.
+    pub fn set_adr(&mut self, project: &str, content: &str) -> Result<()> {
+        if content.trim().is_empty() {
+            self.conn
+                .execute("DELETE FROM adr WHERE project = ?1", params![project])?;
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO adr (project, content, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(project) DO UPDATE SET content = excluded.content,
+                                                updated_at = excluded.updated_at",
+            params![project, content, iso_now()],
+        )?;
+        Ok(())
     }
 
     /// List project names from the cache directory by scanning for `.db`

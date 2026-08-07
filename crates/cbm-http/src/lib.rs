@@ -12,7 +12,7 @@ use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse, Json, Response},
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
     Router,
 };
 use cbm_core::store::Store;
@@ -24,6 +24,7 @@ use utoipa::{OpenApi, ToSchema};
 use utoipa_scalar::{Scalar, Servable};
 
 pub mod tenant;
+pub mod ui;
 
 struct AppState {}
 
@@ -79,6 +80,7 @@ struct ApiDoc;
 /// Start the HTTP server on the given port.
 pub async fn run(port: u16) -> anyhow::Result<()> {
     let state = Arc::new(AppState {});
+    ui::mark_started();
 
     let app = Router::new()
         // Department / access-key admin API (x-admin-key protected).
@@ -95,6 +97,16 @@ pub async fn run(port: u16) -> anyhow::Result<()> {
         // HTTP 工具调用（RESTful，非 MCP 协议）：必须在 /api/*path fallback 之前注册。
         .route("/api/tools", get(handle_tools_list))
         .route("/api/tools/call", post(handle_tool_call))
+        // Graph-UI support endpoints（Projects/Control 页，此前返回 endpoint not implemented）。
+        .route("/api/project-health", get(ui::handle_project_health))
+        .route("/api/adr", get(ui::handle_adr_get).post(ui::handle_adr_post))
+        .route("/api/browse", get(ui::handle_browse))
+        .route("/api/index", post(ui::handle_index))
+        .route("/api/index-status", get(ui::handle_index_status))
+        .route("/api/project", delete(ui::handle_project_delete))
+        .route("/api/logs", get(ui::handle_logs))
+        .route("/api/processes", get(ui::handle_processes))
+        .route("/api/ui-config", get(ui::handle_ui_config))
         .route("/api/*path", get(handle_api_fallback))
         // 交互式 API 文档（Scalar），访问 /apidocs。
         .merge(Scalar::with_url("/apidocs", ApiDoc::openapi()))
@@ -381,7 +393,7 @@ async fn handle_rpc(
 /// Inject auth credentials from HTTP headers into tool args:
 ///   - admin tools ← `x-admin-key`;
 ///   - data tools ← `x-access-key`.
-fn inject_auth_headers(headers: &HeaderMap, tool_name: &str, args: &Value) -> Value {
+pub(crate) fn inject_auth_headers(headers: &HeaderMap, tool_name: &str, args: &Value) -> Value {
     let mut args = args.clone();
     let header = if cbm_mcp::schema::is_admin_tool(tool_name) {
         headers

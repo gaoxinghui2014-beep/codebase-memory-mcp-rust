@@ -1440,21 +1440,51 @@ fn tool_detect_changes(_args: &Value) -> ToolResult {
 }
 
 fn tool_manage_adr(args: &Value) -> ToolResult {
-    let _project = match get_project(args) {
+    let project = match get_project(args) {
         Some(p) => p,
         None => return ToolResult::err(result::missing_project_error()),
     };
     let mode = arg_str(args, "mode").unwrap_or("get");
     match mode {
-        "get" => ToolResult::ok(
-            json!({"content": "", "status": "no_adr", "adr_hint": "No ADR found. Use manage_adr(mode='update', content=...) to create one."})
-                .to_string(),
-        ),
-        "update" | "store" => {
-            // Stub — ADR not persisted.
-            ToolResult::ok(json!({"status": "updated"}).to_string())
+        "get" => {
+            match Store::open(&project).and_then(|s| s.get_adr(&project)) {
+                Ok(Some((content, updated_at))) => ToolResult::ok(
+                    json!({"content": content, "updated_at": updated_at, "status": "ok"})
+                        .to_string(),
+                ),
+                Ok(None) => ToolResult::ok(
+                    json!({"content": "", "status": "no_adr", "adr_hint": "No ADR found. Use manage_adr(mode='update', content=...) to create one."})
+                        .to_string(),
+                ),
+                Err(e) => ToolResult::err(
+                    json!({"error": "cannot read ADR", "detail": e.to_string()}).to_string(),
+                ),
+            }
         }
-        "sections" => ToolResult::ok(json!({"sections": []}).to_string()),
+        "update" | "store" => {
+            let content = arg_str(args, "content").unwrap_or("");
+            match Store::open(&project).and_then(|mut s| s.set_adr(&project, content)) {
+                Ok(()) => ToolResult::ok(
+                    json!({"status": "updated", "project": project}).to_string(),
+                ),
+                Err(e) => ToolResult::err(
+                    json!({"error": "cannot write ADR", "detail": e.to_string()}).to_string(),
+                ),
+            }
+        }
+        "sections" => {
+            // Best-effort: split the stored markdown on `## ` headings.
+            match Store::open(&project).and_then(|s| s.get_adr(&project)) {
+                Ok(Some((content, _))) => {
+                    let sections: Vec<&str> = content
+                        .lines()
+                        .filter(|l| l.starts_with("## "))
+                        .collect();
+                    ToolResult::ok(json!({"sections": sections}).to_string())
+                }
+                _ => ToolResult::ok(json!({"sections": []}).to_string()),
+            }
+        }
         _ => ToolResult::err(json!({"error": "invalid mode"}).to_string()),
     }
 }

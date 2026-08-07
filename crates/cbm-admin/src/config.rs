@@ -77,8 +77,18 @@ fn default_db_url() -> String {
     let dir = resolve_cache_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
     let path = dir.join("admin").join("cbm_admin.db");
     // Windows paths contain backslashes — sqlite URL needs forward slashes.
-    let path = path.to_string_lossy().replace('\\', "/");
-    format!("sqlite://{path}?mode=rwc")
+    let mut s = path.to_string_lossy().replace('\\', "/");
+    // `resolve_cache_dir()` canonicalizes on the HOME fallback, which on
+    // Windows yields extended-length paths `\\?\C:\...` → `//?/C:/...` after
+    // the slash swap. sqlx parses that as a mangled URL (`sqlite:////?/C:...`),
+    // so strip the prefix to get a plain `C:/...` path.
+    for prefix in ["//?/", "/?/"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.to_string();
+            break;
+        }
+    }
+    format!("sqlite://{s}?mode=rwc")
 }
 
 #[cfg(test)]
@@ -90,6 +100,14 @@ mod tests {
         let cfg = Config::default();
         assert!(cfg.auth_required, "CBM_AUTH_REQUIRED defaults to true");
         assert!(cfg.db_url.starts_with("sqlite://"));
+        // The URL must never carry the Windows extended-length prefix — sqlx
+        // rejects `sqlite:////?/C:/...` with "unknown query parameter".
+        assert!(
+            !cfg.db_url.contains("//?/"),
+            "extended-length prefix leaked into db URL: {}",
+            cfg.db_url
+        );
+        assert!(!cfg.db_url.contains("\\\\?\\"), "backslash UNC prefix leaked");
     }
 
     #[test]

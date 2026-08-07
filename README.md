@@ -264,3 +264,22 @@ cargo build --release
 ```
 
 产物位于 `target/debug/codebase-memory-mcp.exe` 或 `target/release/codebase-memory-mcp.exe`。
+
+## Graph-UI 支持端点
+
+graph-ui（Projects / Control 页）依赖的 `/api/*` 端点已全部由 Rust 后端实现（此前落入 fallback 返回 `endpoint not implemented`）：
+
+| 端点 | 方法 | 说明 |
+|---|---|---|
+| `/api/project-health?name=` | GET | 项目健康点：`{status: healthy\|missing\|corrupt, nodes, edges, size_bytes}`（租户保护） |
+| `/api/adr?project=` | GET | 读取 Architecture Decision Record（租户保护） |
+| `/api/adr` | POST | 保存/删除 ADR（body `{project, content}`，空 content 删除；租户保护） |
+| `/api/browse?path=` | GET | 目录浏览（索引对话框选路径用；Windows 枚举盘符） |
+| `/api/index` | POST | 启动**后台**索引任务（body `{root_path, project_name?}`，数据工具：需 access_key 头） |
+| `/api/index-status` | GET | 后台索引任务列表（`indexing`/`done`/`error`，UI 轮询） |
+| `/api/project?name=` | DELETE | 删除项目（数据工具：需 access_key 头） |
+| `/api/logs?lines=` | GET | 当日滚动日志 tail |
+| `/api/processes` | GET | 进程总览（当前进程；CPU/RAM 为 0，待引入进程信息库后增强） |
+| `/api/ui-config` | GET | UI 配置：`{lang, upstream_issues_url}`（语言按 Accept-Language 识别） |
+
+> 数据类端点（project-health / adr / index / project DELETE）沿用部门鉴权：需 `x-department-id` + `x-access-key` 头（或 open 模式）；ADR 持久化于各项目图谱库新增的 `adr` 表（`CREATE TABLE IF NOT EXISTS`，存量库自动升级），MCP `manage_adr` 工具同步从 stub 改为真实读写。

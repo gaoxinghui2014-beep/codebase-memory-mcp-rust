@@ -8,6 +8,7 @@ export const messages = {
       graph: "Graph",
       projects: "Projects",
       control: "Control",
+      access: "Access",
     },
     common: {
       cancel: "Cancel",
@@ -79,6 +80,7 @@ export const messages = {
       graph: "图谱",
       projects: "项目",
       control: "控制",
+      access: "访问控制",
     },
     common: {
       cancel: "取消",

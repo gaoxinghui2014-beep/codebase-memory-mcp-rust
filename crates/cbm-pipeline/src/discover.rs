@@ -373,9 +373,19 @@ fn ends_with_any(s: &str, suffixes: &[&str]) -> bool {
 mod tests {
     use super::*;
     use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    // Tests in one process share the same pid — append a per-call sequence so
+    // parallel tests don't collide in the same temp dir.
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
     fn tmp() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("cbm_disc_test_{}", std::process::id()));
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cbm_disc_test_{}_{}",
+            std::process::id(),
+            seq
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir

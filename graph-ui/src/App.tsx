@@ -2,10 +2,11 @@ import { useCallback, useEffect, useState } from "react";
 import { GraphTab } from "./components/GraphTab";
 import { StatsTab } from "./components/StatsTab";
 import { ControlTab } from "./components/ControlTab";
+import { AccessTab } from "./components/AccessTab";
 import type { TabId } from "./lib/types";
 import { useUiMessages } from "./lib/i18n";
 
-const TAB_IDS: TabId[] = ["graph", "stats", "control"];
+const TAB_IDS: TabId[] = ["graph", "stats", "control", "access"];
 
 interface RouteState {
   tab: TabId;
@@ -61,6 +62,7 @@ export function App() {
     { id: "graph", label: t.tabs.graph },
     { id: "stats", label: t.tabs.projects },
     { id: "control", label: t.tabs.control },
+    { id: "access", label: t.tabs.access },
   ];
 
   return (
@@ -124,6 +126,8 @@ export function App() {
           <GraphTab project={selectedProject} />
         ) : activeTab === "control" ? (
           <ControlTab />
+        ) : activeTab === "access" ? (
+          <AccessTab />
         ) : (
           <StatsTab
             onSelectProject={(p) => navigate("graph", p)}

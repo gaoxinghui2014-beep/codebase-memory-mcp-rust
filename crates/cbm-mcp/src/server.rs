@@ -1,11 +1,17 @@
 //! MCP server: reads JSON-RPC 2.0 requests from stdin (Content-Length framed),
-//! dispatches to the 15 tools and returns responses. Mirrors the C build's
+//! dispatches to the tools and returns responses. Mirrors the C build's
 //! `cbm_mcp_server_handle`.
+//!
+//! Department enforcement (see [`crate::auth`]): every data tool call must
+//! carry a valid `access_key` (default `CBM_AUTH_REQUIRED=true`); projects are
+//! only visible to the department they are bound to.
 
+use crate::auth;
 use crate::prompts;
 use crate::protocol;
 use crate::result::{self, ToolResult};
-use crate::schema::{self, TOOLS};
+use crate::schema;
+use cbm_admin::{AdminDb, Tenant};
 use cbm_core::store::Store;
 use cbm_pipeline::pipeline::{self, IndexMode, PipelineOptions};
 use serde_json::{json, Value};
@@ -100,13 +106,20 @@ pub fn run() {
     }
 }
 
-/// Build `tools/list` result (exact same order/annotations as C build).
+/// Build `tools/list` result: the 15 data tools (with `access_key` injected)
+/// plus the admin tools.
 fn tools_list_result() -> Value {
-    let tools: Vec<Value> = TOOLS
-        .iter()
+    let tools: Vec<Value> = schema::all_tools()
         .map(|t| {
+            // Data tools advertise the access_key property; admin tools carry
+            // their own admin_key property (schema defines it directly).
+            let schema_json = if schema::is_admin_tool(t.name) {
+                t.input_schema.to_string()
+            } else {
+                schema::inject_access_key(t.input_schema)
+            };
             let input_schema: Value =
-                serde_json::from_str(t.input_schema).unwrap_or(json!({}));
+                serde_json::from_str(&schema_json).unwrap_or(json!({}));
             let output_schema: Value =
                 serde_json::from_str(schema::OUTPUT_SCHEMA).unwrap_or(json!({}));
             json!({
@@ -158,9 +171,87 @@ pub fn call_tool(name: &str, args: &Value) -> ToolResult {
     result
 }
 
-fn dispatch_tool(name: &str, args: &Value) -> ToolResult {
+pub fn dispatch_tool(name: &str, args: &Value) -> ToolResult {
+    match cbm_admin::global() {
+        Some(admin) => dispatch_with_admin(admin, name, args),
+        None => auth::not_initialized_error(),
+    }
+}
+
+/// Dispatch with an explicit admin store (used by the HTTP layer and tests).
+fn dispatch_with_admin(admin: &AdminDb, name: &str, args: &Value) -> ToolResult {
+    // Admin tools manage tenants — they are not tenant-scoped.
+    if schema::is_admin_tool(name) {
+        return dispatch_admin_tool(admin, name, args);
+    }
+
+    // Tenant resolution for data tools.
+    let (tenant, args) = match auth::resolve_tenant(admin, args) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+
+    // Project-scoped enforcement (list_projects is filtered instead).
+    if name != "list_projects" {
+        if let Some(project) = get_project(&args) {
+            if let Some(t) = &tenant {
+                if let Err(e) = auth::check_project_access(admin, t, &project) {
+                    return e;
+                }
+            }
+        }
+    }
+
     match name {
-        "index_repository" => tool_index_repository(args),
+        "list_projects" => tool_list_projects(admin, &args, tenant.as_ref()),
+        "index_repository" => {
+            let result = tool_index_repository(&args);
+            // Bind the indexed project to the tenant's department so it becomes
+            // visible to that department's keys.
+            if !result.is_error {
+                if let Some(t) = &tenant {
+                    if let Some(project) = result
+                        .structured_content
+                        .get("project")
+                        .and_then(|v| v.as_str())
+                    {
+                        let repo_path = arg_str(&args, "repo_path").unwrap_or("");
+                        if let Err(e) =
+                            admin.register_repository(t.department_id, project, repo_path)
+                        {
+                            tracing::warn!(
+                                project,
+                                error = %e,
+                                "failed to register repository binding"
+                            );
+                        }
+                    }
+                }
+            }
+            result
+        }
+        "delete_project" => {
+            let result = tool_delete_project(&args);
+            if !result.is_error {
+                if let Some(project) = get_project(&args) {
+                    if let Err(e) = admin.unregister_repository(&project) {
+                        tracing::warn!(
+                            project,
+                            error = %e,
+                            "failed to unregister repository binding"
+                        );
+                    }
+                }
+            }
+            result
+        }
+        _ => dispatch_data_tool(name, &args),
+    }
+}
+
+/// The original 15-way data-tool dispatch (minus the special-cased tools).
+fn dispatch_data_tool(name: &str, args: &Value) -> ToolResult {
+    match name {
         "search_graph" => tool_search_graph(args),
         "query_graph" => tool_query_graph(args),
         "trace_path" | "trace_call_path" => tool_trace_path(args),
@@ -168,14 +259,151 @@ fn dispatch_tool(name: &str, args: &Value) -> ToolResult {
         "get_graph_schema" => tool_get_graph_schema(args),
         "get_architecture" => tool_get_architecture(args),
         "search_code" => tool_search_code(args),
-        "list_projects" => tool_list_projects(args),
-        "delete_project" => tool_delete_project(args),
         "index_status" => tool_index_status(args),
         "check_index_coverage" => tool_check_index_coverage(args),
         "detect_changes" => tool_detect_changes(args),
         "manage_adr" => tool_manage_adr(args),
         "ingest_traces" => tool_ingest_traces(args),
         _ => ToolResult::err(format!("unknown tool: {}", name)),
+    }
+}
+
+// ── Admin tool implementations (department / key / project management) ─────
+
+/// Dispatch an admin tool. Gated by `CBM_ADMIN_API_KEY` when configured.
+fn dispatch_admin_tool(admin: &AdminDb, name: &str, args: &Value) -> ToolResult {
+    if let Err(e) = auth::check_admin(admin, args) {
+        return e;
+    }
+    match name {
+        "admin_create_department" => tool_admin_create_department(admin, args),
+        "admin_list_departments" => tool_admin_list_departments(admin),
+        "admin_list_keys" => tool_admin_list_keys(admin, args),
+        "admin_reset_key" => tool_admin_reset_key(admin, args),
+        "admin_revoke_key" => tool_admin_revoke_key(admin, args),
+        "admin_bind_project" => tool_admin_bind_project(admin, args),
+        "admin_list_projects" => tool_admin_list_projects(admin),
+        _ => ToolResult::err(format!("unknown admin tool: {}", name)),
+    }
+}
+
+fn tool_admin_create_department(admin: &AdminDb, args: &Value) -> ToolResult {
+    let name = match arg_str(args, "name") {
+        Some(n) => n,
+        None => return ToolResult::err(json!({"error": "name is required"}).to_string()),
+    };
+    let description = arg_str(args, "description").unwrap_or("");
+    match admin.create_department(name, description) {
+        Ok((dept, plain)) => ToolResult::ok(
+            json!({
+                "department": dept,
+                "access_key": plain,
+                "warning": "Store this key now — it is shown only once (only its SHA-256 hash is persisted)."
+            })
+            .to_string(),
+        ),
+        Err(e) => ToolResult::err(
+            json!({"error": "create_department failed", "detail": e.to_string()}).to_string(),
+        ),
+    }
+}
+
+fn tool_admin_list_departments(admin: &AdminDb) -> ToolResult {
+    match admin.list_departments() {
+        Ok(depts) => ToolResult::ok(json!({"count": depts.len(), "departments": depts}).to_string()),
+        Err(e) => ToolResult::err(
+            json!({"error": "list_departments failed", "detail": e.to_string()}).to_string(),
+        ),
+    }
+}
+
+fn tool_admin_list_keys(admin: &AdminDb, args: &Value) -> ToolResult {
+    let department_id = match args.get("department_id").and_then(|v| v.as_i64()) {
+        Some(id) => id,
+        None => {
+            return ToolResult::err(json!({"error": "department_id is required"}).to_string())
+        }
+    };
+    match admin.list_keys(department_id) {
+        Ok(keys) => ToolResult::ok(json!({"count": keys.len(), "keys": keys}).to_string()),
+        Err(e) => ToolResult::err(
+            json!({"error": "list_keys failed", "detail": e.to_string()}).to_string(),
+        ),
+    }
+}
+
+fn tool_admin_reset_key(admin: &AdminDb, args: &Value) -> ToolResult {
+    let department_id = match args.get("department_id").and_then(|v| v.as_i64()) {
+        Some(id) => id,
+        None => {
+            return ToolResult::err(json!({"error": "department_id is required"}).to_string())
+        }
+    };
+    let key_id = match args.get("key_id").and_then(|v| v.as_i64()) {
+        Some(id) => id,
+        None => return ToolResult::err(json!({"error": "key_id is required"}).to_string()),
+    };
+    match admin.reset_key(department_id, key_id) {
+        Ok(plain) => ToolResult::ok(
+            json!({
+                "access_key": plain,
+                "warning": "Store this key now — it is shown only once; the old key is revoked immediately."
+            })
+            .to_string(),
+        ),
+        Err(e) => ToolResult::err(
+            json!({"error": "reset_key failed", "detail": e.to_string()}).to_string(),
+        ),
+    }
+}
+
+fn tool_admin_revoke_key(admin: &AdminDb, args: &Value) -> ToolResult {
+    let department_id = match args.get("department_id").and_then(|v| v.as_i64()) {
+        Some(id) => id,
+        None => {
+            return ToolResult::err(json!({"error": "department_id is required"}).to_string())
+        }
+    };
+    let key_id = match args.get("key_id").and_then(|v| v.as_i64()) {
+        Some(id) => id,
+        None => return ToolResult::err(json!({"error": "key_id is required"}).to_string()),
+    };
+    match admin.revoke_key(department_id, key_id) {
+        Ok(()) => ToolResult::ok(json!({"status": "revoked"}).to_string()),
+        Err(e) => ToolResult::err(
+            json!({"error": "revoke_key failed", "detail": e.to_string()}).to_string(),
+        ),
+    }
+}
+
+fn tool_admin_bind_project(admin: &AdminDb, args: &Value) -> ToolResult {
+    let project = match arg_str(args, "project") {
+        Some(p) => p,
+        None => return ToolResult::err(json!({"error": "project is required"}).to_string()),
+    };
+    let department_id = match args.get("department_id").and_then(|v| v.as_i64()) {
+        Some(id) => id,
+        None => {
+            return ToolResult::err(json!({"error": "department_id is required"}).to_string())
+        }
+    };
+    match admin.register_repository(department_id, project, "") {
+        Ok(()) => ToolResult::ok(
+            json!({"status": "bound", "project": project, "department_id": department_id})
+                .to_string(),
+        ),
+        Err(e) => ToolResult::err(
+            json!({"error": "bind_project failed", "detail": e.to_string()}).to_string(),
+        ),
+    }
+}
+
+fn tool_admin_list_projects(admin: &AdminDb) -> ToolResult {
+    match admin.list_repositories() {
+        Ok(repos) => ToolResult::ok(json!({"count": repos.len(), "projects": repos}).to_string()),
+        Err(e) => ToolResult::err(
+            json!({"error": "list_projects failed", "detail": e.to_string()}).to_string(),
+        ),
     }
 }
 
@@ -214,8 +442,8 @@ fn open_store(project: &str) -> Result<Store, ToolResult> {
     }
 }
 
-fn tool_list_projects(_args: &Value) -> ToolResult {
-    let names = match Store::list_project_names_in_cache() {
+fn tool_list_projects(admin: &AdminDb, _args: &Value, tenant: Option<&Tenant>) -> ToolResult {
+    let all_names = match Store::list_project_names_in_cache() {
         Ok(n) => n,
         Err(_) => {
             return ToolResult::err(
@@ -226,6 +454,26 @@ fn tool_list_projects(_args: &Value) -> ToolResult {
                 .to_string(),
             )
         }
+    };
+    // Tenant mode: only projects bound to the caller's department.
+    let names: Vec<String> = match tenant {
+        Some(t) => match admin.list_projects_for(t.department_id) {
+            Ok(bound) => {
+                let bound: std::collections::HashSet<String> =
+                    bound.into_iter().map(|r| r.project).collect();
+                all_names
+                    .into_iter()
+                    .filter(|n| bound.contains(n))
+                    .collect()
+            }
+            Err(e) => {
+                return ToolResult::err(
+                    json!({"error": "cannot list department projects", "detail": e.to_string()})
+                        .to_string(),
+                )
+            }
+        },
+        None => all_names,
     };
     let mut projects: Vec<Value> = Vec::new();
     for name in &names {
@@ -259,7 +507,7 @@ fn tool_list_projects(_args: &Value) -> ToolResult {
         m.insert(
             "hint".into(),
             Value::String(
-                "No projects indexed. Call index_repository(repo_path=...) first."
+                "No projects indexed (or none bound to your department). Call index_repository(repo_path=...) first or ask an admin to bind projects."
                     .into(),
             ),
         );
@@ -1221,4 +1469,130 @@ fn tool_ingest_traces(args: &Value) -> ToolResult {
         })
         .to_string(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cbm_admin::Config;
+
+    /// Fresh AdminDb on a temp sqlite file.
+    fn test_admin(auth_required: bool, admin_api_key: Option<&str>) -> AdminDb {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("t.db").to_string_lossy().replace('\\', "/")
+        );
+        AdminDb::connect(&Config {
+            db_url: url,
+            auth_required,
+            admin_api_key: admin_api_key.map(str::to_string),
+        })
+        .expect("connect admin db")
+    }
+
+    #[test]
+    fn tools_list_advertises_access_key_and_admin_tools() {
+        let v = tools_list_result();
+        let tools = v["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), 15 + 7, "15 data + 7 admin tools");
+        let search = tools
+            .iter()
+            .find(|t| t["name"] == "search_graph")
+            .expect("search_graph present");
+        assert_eq!(search["inputSchema"]["properties"]["access_key"]["type"], "string");
+        assert!(tools.iter().any(|t| t["name"] == "admin_create_department"));
+    }
+
+    #[test]
+    fn missing_key_is_rejected_when_auth_required() {
+        let admin = test_admin(true, None);
+        let r = dispatch_with_admin(
+            &admin,
+            "search_graph",
+            &json!({"project": "proj-x", "query": "login"}),
+        );
+        assert!(r.is_error);
+        assert!(r.text.contains("unauthorized"), "{}", r.text);
+    }
+
+    #[test]
+    fn valid_key_passes_auth_then_fails_on_unindexed_project() {
+        let admin = test_admin(true, None);
+        let (dept, key) = admin.create_department("A", "").unwrap();
+        admin.register_repository(dept.id, "proj-x", "/repo/x").unwrap();
+
+        let r = dispatch_with_admin(
+            &admin,
+            "search_graph",
+            &json!({"project": "proj-x", "query": "login", "access_key": key}),
+        );
+        // Auth passes; the project is simply not indexed in the cache dir.
+        assert!(!r.text.contains("unauthorized"), "{}", r.text);
+        assert!(r.text.contains("project not found"), "{}", r.text);
+    }
+
+    #[test]
+    fn cross_department_project_is_denied() {
+        let admin = test_admin(true, None);
+        let (dept_a, _key_a) = admin.create_department("A", "").unwrap();
+        let (_dept_b, key_b) = admin.create_department("B", "").unwrap();
+        admin.register_repository(dept_a.id, "proj-x", "/repo/x").unwrap();
+
+        let r = dispatch_with_admin(
+            &admin,
+            "search_graph",
+            &json!({"project": "proj-x", "query": "login", "access_key": key_b}),
+        );
+        assert!(r.is_error);
+        assert!(r.text.contains("not bound to your department"), "{}", r.text);
+    }
+
+    #[test]
+    fn open_mode_allows_calls_without_key() {
+        let admin = test_admin(false, None);
+        let r = dispatch_with_admin(
+            &admin,
+            "search_graph",
+            &json!({"project": "proj-x", "query": "login"}),
+        );
+        // Open mode: no auth error; fails later on the unindexed project.
+        assert!(!r.text.contains("unauthorized"), "{}", r.text);
+    }
+
+    #[test]
+    fn admin_tools_require_key_when_configured() {
+        let admin = test_admin(true, Some("adm1n"));
+        let denied = dispatch_with_admin(
+            &admin,
+            "admin_create_department",
+            &json!({"name": "X"}),
+        );
+        assert!(denied.is_error && denied.text.contains("admin key required"), "{}", denied.text);
+
+        let ok = dispatch_with_admin(
+            &admin,
+            "admin_create_department",
+            &json!({"name": "X", "admin_key": "adm1n"}),
+        );
+        assert!(!ok.is_error, "{}", ok.text);
+        assert!(ok.structured_content.get("access_key").is_some());
+        // The returned plaintext key authenticates as a tenant.
+        let key = ok.structured_content["access_key"].as_str().unwrap();
+        assert!(admin.authenticate(key).is_ok());
+    }
+
+    #[test]
+    fn admin_bind_project_then_tenant_sees_it() {
+        let admin = test_admin(true, None);
+        let (dept, key) = admin.create_department("A", "").unwrap();
+        let r = dispatch_with_admin(
+            &admin,
+            "admin_bind_project",
+            &json!({"project": "proj-y", "department_id": dept.id}),
+        );
+        assert!(!r.is_error, "{}", r.text);
+        let tenant = admin.authenticate(&key).unwrap();
+        assert!(admin.can_access_project("proj-y", &tenant).unwrap());
+    }
 }

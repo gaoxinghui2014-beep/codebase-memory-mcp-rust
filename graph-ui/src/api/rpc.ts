@@ -1,5 +1,7 @@
 /* JSON-RPC client — speaks the same protocol as MCP clients via POST /rpc */
 
+import { adminHeaders, dataHeaders } from "./auth";
+
 let _nextId = 1;
 
 export class RpcError extends Error {
@@ -12,13 +14,21 @@ export class RpcError extends Error {
   }
 }
 
+export interface CallToolOptions {
+  /** True for admin tools (admin_*) — attaches x-admin-key instead of the
+   * department access key. */
+  admin?: boolean;
+}
+
 export async function callTool<T = unknown>(
   name: string,
   args: Record<string, unknown> = {},
+  opts: CallToolOptions = {},
 ): Promise<T> {
+  const headers = opts.admin ? adminHeaders() : dataHeaders();
   const res = await fetch("/rpc", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...headers },
     body: JSON.stringify({
       jsonrpc: "2.0",
       id: _nextId++,

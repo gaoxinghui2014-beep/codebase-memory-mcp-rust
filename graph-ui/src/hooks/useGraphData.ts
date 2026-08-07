@@ -1,5 +1,6 @@
 import { useCallback, useState } from "react";
 import type { GraphData } from "../lib/types";
+import { dataHeaders } from "../api/auth";
 
 export interface LoadProgress {
   receivedBytes: number;
@@ -48,7 +49,7 @@ export async function fetchLayout(
 ): Promise<GraphData> {
   const params = new URLSearchParams({ project, max_nodes: String(maxNodes) });
   if (graph === "missed") params.set("graph", "missed");
-  const res = await fetch(`/api/layout?${params}`);
+  const res = await fetch(`/api/layout?${params}`, { headers: dataHeaders() });
 
   if (!res.ok) {
     const body = await res.json().catch(() => ({ error: res.statusText }));

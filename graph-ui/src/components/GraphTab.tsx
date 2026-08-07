@@ -27,6 +27,7 @@ import { ResizeHandle } from "./ResizeHandle";
 import { ErrorBoundary } from "./ErrorBoundary";
 import type { GraphNode, GraphData, RepoInfo } from "../lib/types";
 import { colorForStatus } from "../lib/colors";
+import { dataHeaders } from "../api/auth";
 
 /* Persist panel widths */
 function loadWidth(key: string, fallback: number): number {
@@ -246,7 +247,9 @@ export function GraphTab({ project }: GraphTabProps) {
       return;
     }
     let cancelled = false;
-    fetch(`/api/repo-info?project=${encodeURIComponent(project)}`)
+    fetch(`/api/repo-info?project=${encodeURIComponent(project)}`, {
+      headers: dataHeaders(),
+    })
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (!cancelled && d && !d.error) setRepoInfo(d as RepoInfo);

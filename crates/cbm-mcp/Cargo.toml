@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 cbm-core = { path = "../cbm-core" }
 cbm-pipeline = { path = "../cbm-pipeline" }
+cbm-admin = { path = "../cbm-admin" }
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
@@ -15,3 +16,6 @@ thiserror.workspace = true
 log.workspace = true
 tracing.workspace = true
 regex.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

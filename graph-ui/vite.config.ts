@@ -1,5 +1,6 @@
-/// <reference types="vitest" />
-import { defineConfig, type ProxyOptions } from "vite";
+/// <reference types="vitest/config" />
+import { defineConfig } from "vitest/config";
+import type { ProxyOptions } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import path from "path";
@@ -18,6 +19,9 @@ const uiBackendProxy = (): ProxyOptions => ({
   bypass(req, res) {
     const origin = req.headers.origin;
     if (origin !== undefined && !uiDevOrigins.has(origin)) {
+      // `res` is undefined for WebSocket upgrade requests — those cannot be
+      // rejected here, so let the proxy handle them.
+      if (!res) return false;
       res.writeHead(403, { "Content-Type": "application/json" });
       res.end('{"error":"forbidden origin"}');
       return false;

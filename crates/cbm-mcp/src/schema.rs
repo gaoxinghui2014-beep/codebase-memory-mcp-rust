@@ -1,6 +1,12 @@
-//! The 15 MCP tool definitions: name, title, description, inputSchema, and
-//! annotations. These are copied VERBATIM from `src/mcp/mcp.c`'s `TOOLS[]`
-//! array so `tools/list` returns byte-identical output to the C build.
+//! MCP tool definitions: name, title, description, inputSchema, and
+//! annotations. The 15 data tools are copied VERBATIM from `src/mcp/mcp.c`'s
+//! `TOOLS[]` array so `tools/list` stays byte-identical to the C build (modulo
+//! the injected `access_key` property — see [`inject_access_key`]).
+//!
+//! Department enforcement adds:
+//!   - an `access_key` property injected into every data tool's inputSchema at
+//!     `tools/list` time (the static schemas stay untouched);
+//!   - 6 admin tools ([`ADMIN_TOOLS`]) for department/key/project management.
 
 /// One tool definition.
 pub struct ToolDef {
@@ -17,6 +23,109 @@ pub struct ToolDef {
 /// The standard output schema advertised for every tool (object, additional
 /// properties true). Mirrors MCP_TOOL_OUTPUT_SCHEMA in mcp.c.
 pub const OUTPUT_SCHEMA: &str = r#"{"type":"object","additionalProperties":true}"#;
+
+/// The `access_key` property injected into every data tool's inputSchema.
+/// Present so schema-driven clients (agents) know to pass the department key.
+pub const ACCESS_KEY_PROP: &str = r#"{"type":"string","description":"Department access key (cbm_...). Required when CBM_AUTH_REQUIRED=true. Issued via admin_create_department / the graph-ui Access tab."}"#;
+
+/// Inject the `access_key` property into a tool's inputSchema JSON (if not
+/// already present). Deterministic output; used by `tools/list`.
+pub fn inject_access_key(input_schema: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(input_schema) {
+        Ok(mut v) => {
+            if let Some(obj) = v.as_object_mut() {
+                let props = obj
+                    .entry("properties")
+                    .or_insert_with(|| serde_json::json!({}));
+                if let Some(p) = props.as_object_mut() {
+                    p.entry("access_key")
+                        .or_insert_with(|| serde_json::from_str(ACCESS_KEY_PROP).unwrap());
+                }
+            }
+            v.to_string()
+        }
+        Err(_) => input_schema.to_string(),
+    }
+}
+
+/// Admin tools: department / access-key / project-binding management.
+///
+/// These are **not** tenant-scoped — they manage tenants. The `admin_key`
+/// argument is checked against `CBM_ADMIN_API_KEY` when that env var is set
+/// (stdio/CLI callers are trusted when it is unset; the HTTP layer refuses
+/// admin operations without `x-admin-key` regardless).
+pub const ADMIN_TOOLS: &[ToolDef] = &[
+    ToolDef {
+        name: "admin_create_department",
+        title: "Create department",
+        description: "Create a department and issue its first access key. The plaintext key is returned exactly once — store it now (only its SHA-256 hash is persisted).",
+        input_schema: r#"{"type":"object","properties":{"name":{"type":"string","description":"Department name (unique)"},"description":{"type":"string","default":""},"admin_key":{"type":"string","description":"Admin key (CBM_ADMIN_API_KEY) when configured"}},"required":["name"]}"#,
+        read_only: false,
+        destructive: false,
+        idempotent: false,
+        open_world: false,
+    },
+    ToolDef {
+        name: "admin_list_departments",
+        title: "List departments",
+        description: "List all departments with access-key counts.",
+        input_schema: r#"{"type":"object","properties":{"admin_key":{"type":"string","description":"Admin key (CBM_ADMIN_API_KEY) when configured"}}}"#,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+    },
+    ToolDef {
+        name: "admin_list_keys",
+        title: "List department keys",
+        description: "List access keys of a department (prefixes only, never the hash).",
+        input_schema: r#"{"type":"object","properties":{"department_id":{"type":"integer"},"admin_key":{"type":"string","description":"Admin key (CBM_ADMIN_API_KEY) when configured"}},"required":["department_id"]}"#,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+    },
+    ToolDef {
+        name: "admin_reset_key",
+        title: "Reset department key",
+        description: "Revoke an access key and issue a new one for the same department. The new plaintext key is returned exactly once.",
+        input_schema: r#"{"type":"object","properties":{"department_id":{"type":"integer"},"key_id":{"type":"integer"},"admin_key":{"type":"string","description":"Admin key (CBM_ADMIN_API_KEY) when configured"}},"required":["department_id","key_id"]}"#,
+        read_only: false,
+        destructive: true,
+        idempotent: false,
+        open_world: false,
+    },
+    ToolDef {
+        name: "admin_revoke_key",
+        title: "Revoke department key",
+        description: "Revoke an access key immediately (no replacement).",
+        input_schema: r#"{"type":"object","properties":{"department_id":{"type":"integer"},"key_id":{"type":"integer"},"admin_key":{"type":"string","description":"Admin key (CBM_ADMIN_API_KEY) when configured"}},"required":["department_id","key_id"]}"#,
+        read_only: false,
+        destructive: true,
+        idempotent: false,
+        open_world: false,
+    },
+    ToolDef {
+        name: "admin_bind_project",
+        title: "Bind project to department",
+        description: "Bind a knowledge-graph project to a department. Bound projects are only visible to that department's access keys.",
+        input_schema: r#"{"type":"object","properties":{"project":{"type":"string","description":"Project name (from list_projects)"},"department_id":{"type":"integer"},"admin_key":{"type":"string","description":"Admin key (CBM_ADMIN_API_KEY) when configured"}},"required":["project","department_id"]}"#,
+        read_only: false,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+    },
+    ToolDef {
+        name: "admin_list_projects",
+        title: "List project bindings",
+        description: "List all project→department bindings (admin view).",
+        input_schema: r#"{"type":"object","properties":{"admin_key":{"type":"string","description":"Admin key (CBM_ADMIN_API_KEY) when configured"}}}"#,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+    },
+];
 
 pub const TOOLS: &[ToolDef] = &[
     ToolDef {
@@ -171,12 +280,22 @@ pub const TOOLS: &[ToolDef] = &[
     },
 ];
 
-/// Number of tools (must be 15 for the C build's tool_count).
+/// Number of data tools (must be 15 for the C build's tool_count).
 pub const TOOL_COUNT: usize = TOOLS.len();
 
-/// Look up a tool by name.
+/// All advertised tools: data tools + admin tools.
+pub fn all_tools() -> impl Iterator<Item = &'static ToolDef> {
+    TOOLS.iter().chain(ADMIN_TOOLS.iter())
+}
+
+/// Look up a tool by name (data or admin).
 pub fn find(name: &str) -> Option<&'static ToolDef> {
-    TOOLS.iter().find(|t| t.name == name)
+    all_tools().find(|t| t.name == name)
+}
+
+/// Whether the tool is an admin tool (tenant management, not tenant-scoped).
+pub fn is_admin_tool(name: &str) -> bool {
+    ADMIN_TOOLS.iter().any(|t| t.name == name)
 }
 
 #[cfg(test)]
@@ -185,17 +304,43 @@ mod tests {
 
     #[test]
     fn has_fifteen_tools() {
-        assert_eq!(TOOL_COUNT, 15, "MCP advertises exactly 15 tools");
+        assert_eq!(TOOL_COUNT, 15, "MCP advertises exactly 15 data tools");
+    }
+
+    #[test]
+    fn has_seven_admin_tools() {
+        assert_eq!(ADMIN_TOOLS.len(), 7);
+        for expected in [
+            "admin_create_department",
+            "admin_list_departments",
+            "admin_list_keys",
+            "admin_reset_key",
+            "admin_revoke_key",
+            "admin_bind_project",
+            "admin_list_projects",
+        ] {
+            assert!(is_admin_tool(expected), "missing admin tool {}", expected);
+        }
+        assert!(!is_admin_tool("search_graph"));
     }
 
     #[test]
     fn all_schemas_parse_as_json() {
-        for t in TOOLS {
+        for t in all_tools() {
             let parsed: serde_json::Value = serde_json::from_str(t.input_schema).unwrap_or_else(
                 |e| panic!("tool {} inputSchema is not valid JSON: {}", t.name, e),
             );
             assert_eq!(parsed["type"], "object", "tool {} schema type", t.name);
         }
+    }
+
+    #[test]
+    fn access_key_is_injected_into_schemas() {
+        let with_key = inject_access_key(TOOLS[1].input_schema); // search_graph
+        let v: serde_json::Value = serde_json::from_str(&with_key).unwrap();
+        assert_eq!(v["properties"]["access_key"]["type"], "string");
+        // Idempotent.
+        assert_eq!(inject_access_key(&with_key), with_key);
     }
 
     #[test]

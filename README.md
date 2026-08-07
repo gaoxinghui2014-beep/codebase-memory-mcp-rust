@@ -125,6 +125,53 @@ curl -X POST http://127.0.0.1:9749/api/tools/call \
 接口同样在 `/apidocs` 的 Scalar 文档里可见、可在线试调（tag 为 `tools`）。
 
 
+## 部门化访问控制（access_key）
+
+知识图谱按**部门（租户）**隔离：每个项目必须绑定到一个部门，所有数据工具调用必须携带该部门签发的 `access_key`（`cbm_` 前缀），否则返回 `unauthorized`。密钥只存 SHA-256 哈希，明文在创建/重置时仅返回一次。
+
+**数据落地**：部门/密钥/项目绑定持久化在关系数据库（经 `rust-database-compatible-access-sdk`，默认本地 SQLite `admin/cbm_admin.db`，位于图谱缓存目录下）。
+
+### 环境变量
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `CBM_DB_URL` | `sqlite://<cache>/admin/cbm_admin.db?mode=rwc` | 管理库（支持 mysql/postgres，如 `mysql://user:pwd@host/cbm`） |
+| `CBM_AUTH_REQUIRED` | `true` | 是否强制鉴权（**默认强制**） |
+| `CBM_ADMIN_API_KEY` | 未设置 | 管理操作密钥。HTTP 模式下未设置则 admin API 整体拒绝；stdio/CLI 调用方在未设置时按本地可信处理，设置后需在 `admin_key` 参数中携带 |
+| `CBM_CACHE_DIR` | `~/.cache/codebase-memory-mcp` | 图谱缓存目录（admin 库默认放其 `admin/` 子目录） |
+
+### 首次引导（bootstrap）
+
+```bash
+export CBM_ADMIN_API_KEY=your-admin-key
+# 1) 启动服务（stdio 或 --ui=true 均可）
+# 2) 创建部门（返回明文 access_key，仅此一次）
+codebase-memory-mcp cli admin_create_department \
+  --args-file <(echo '{"name":"平台研发部","admin_key":"your-admin-key"}')
+# 3) 绑定项目到部门
+codebase-memory-mcp cli admin_bind_project \
+  --args-file <(echo '{"project":"<项目名>","department_id":1,"admin_key":"your-admin-key"}')
+# 4) 客户端调用数据工具时携带 access_key
+codebase-memory-mcp cli search_graph \
+  --args-file <(echo '{"project":"<项目名>","query":"login","access_key":"<cbm_...>"}')
+```
+
+### MCP 工具
+
+- 15 个数据工具的 inputSchema 均注入可选 `access_key` 属性（`tools/list` 可见）；
+- 新增 7 个 admin 工具：`admin_create_department` / `admin_list_departments` / `admin_list_keys` / `admin_reset_key` / `admin_revoke_key` / `admin_bind_project` / `admin_list_projects`；
+- 索引成功（`index_repository`）自动把项目绑定到调用方部门；`delete_project` 同步解除绑定；`list_projects` 只返回本部门项目。
+
+### HTTP API
+
+- 数据端点（`/rpc`、`/api/layout`、`/api/projects`、`/api/repo-info`、`/api/tools*`）从 `x-department-id` + `x-access-key` 请求头解析租户；无头且开启强制鉴权时返回 401；
+- admin API（`/api/admin/departments` 及其 `/keys`、`/keys/reset`、`/keys/:kid/revoke`、`/api/admin/projects`、`PUT /api/admin/projects/:project`）要求 `x-admin-key` 且 `CBM_ADMIN_API_KEY` 已配置；
+- graph-ui 新增 **Access** 页：连接设置（管理密钥/部门 access_key）、部门与密钥管理（创建/重置/吊销，明文密钥弹窗仅显示一次）、项目→部门绑定。
+
+### 调用方适配（Breaking change）
+
+`CBM_AUTH_REQUIRED` 默认 `true`：现有直接调用方（如 testhub 的 `cbm_code_tools.py` CLI 调用）需在工具参数中携带 `access_key`；`auto-sphere-agent-app` 已按部门自动携带（部门密钥经 `POST /v1/admin/departments/{id}/cbm-key` 配置）。
+
 ## 日志
 
 后端基于 `tracing` 实现日志，**始终写入文件**，**控制台输出可由启动参数控制**。

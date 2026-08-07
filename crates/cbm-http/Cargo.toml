@@ -8,11 +8,13 @@ license.workspace = true
 [dependencies]
 cbm-core = { path = "../cbm-core" }
 cbm-mcp = { path = "../cbm-mcp" }
+cbm-admin = { path = "../cbm-admin" }
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 log.workspace = true
 tracing.workspace = true
+async-trait = "0.1"
 axum.workspace = true
 tokio.workspace = true
 tower-http.workspace = true

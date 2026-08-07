@@ -9,10 +9,10 @@
 
 use axum::{
     body::Bytes,
-    extract::{Query, State},
-    http::StatusCode,
-    response::{Html, Json},
-    routing::{get, post},
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{Html, IntoResponse, Json, Response},
+    routing::{get, post, put},
     Router,
 };
 use cbm_core::store::Store;
@@ -22,6 +22,8 @@ use std::sync::Arc;
 use std::collections::HashMap;
 use utoipa::{OpenApi, ToSchema};
 use utoipa_scalar::{Scalar, Servable};
+
+pub mod tenant;
 
 struct AppState {}
 
@@ -41,6 +43,13 @@ struct AppState {}
         handle_repo_info,
         handle_tools_list,
         handle_tool_call,
+        handle_admin_departments,
+        handle_admin_create_department,
+        handle_admin_list_keys,
+        handle_admin_reset_key,
+        handle_admin_revoke_key,
+        handle_admin_list_projects,
+        handle_admin_bind_project,
     ),
     components(schemas(
         RpcRequest,
@@ -62,6 +71,7 @@ struct AppState {}
         (name = "layout", description = "3D graph layout"),
         (name = "repo", description = "Repository metadata"),
         (name = "tools", description = "RESTful tool calling (non-MCP)"),
+        (name = "admin", description = "Department / access-key administration (x-admin-key)"),
     ),
 )]
 struct ApiDoc;
@@ -71,6 +81,13 @@ pub async fn run(port: u16) -> anyhow::Result<()> {
     let state = Arc::new(AppState {});
 
     let app = Router::new()
+        // Department / access-key admin API (x-admin-key protected).
+        .route("/api/admin/departments", get(handle_admin_departments).post(handle_admin_create_department))
+        .route("/api/admin/departments/:id/keys", get(handle_admin_list_keys))
+        .route("/api/admin/departments/:id/keys/reset", post(handle_admin_reset_key))
+        .route("/api/admin/departments/:id/keys/:key_id/revoke", post(handle_admin_revoke_key))
+        .route("/api/admin/projects", get(handle_admin_list_projects))
+        .route("/api/admin/projects/:project", put(handle_admin_bind_project))
         .route("/rpc", post(handle_rpc))
         .route("/api/projects", get(handle_projects))
         .route("/api/layout", get(handle_layout))
@@ -275,6 +292,7 @@ struct ToolInfo {
 )]
 async fn handle_rpc(
     State(_state): State<Arc<AppState>>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Json<Value> {
     let request: Value = serde_json::from_slice(&body).unwrap_or_default();
@@ -284,12 +302,15 @@ async fn handle_rpc(
 
     let result = match method {
         "tools/list" => {
-            let tools = cbm_mcp::schema::TOOLS;
-            let tools_list: Vec<Value> = tools
-                .iter()
+            let tools_list: Vec<Value> = cbm_mcp::schema::all_tools()
                 .map(|t| {
+                    let schema_json = if cbm_mcp::schema::is_admin_tool(t.name) {
+                        t.input_schema.to_string()
+                    } else {
+                        cbm_mcp::schema::inject_access_key(t.input_schema)
+                    };
                     let input_schema: Value =
-                        serde_json::from_str(t.input_schema).unwrap_or_default();
+                        serde_json::from_str(&schema_json).unwrap_or_default();
                     let output_schema: Value =
                         serde_json::from_str(cbm_mcp::schema::OUTPUT_SCHEMA).unwrap_or_default();
                     json!({
@@ -313,7 +334,20 @@ async fn handle_rpc(
         "tools/call" => {
             let params = request.get("params").and_then(|v| v.as_object()).cloned().unwrap_or_default();
             let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let args = params.get("arguments").cloned().unwrap_or_default();
+            // Admin tools over HTTP are refused unless CBM_ADMIN_API_KEY is
+            // configured (stdio/CLI callers are trusted locally instead).
+            if cbm_mcp::schema::is_admin_tool(tool_name)
+                && cbm_admin::global()
+                    .map(|a| a.cfg.admin_api_key.is_none())
+                    .unwrap_or(true)
+            {
+                return Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": id.cloned().unwrap_or(Value::Null),
+                    "error": {"code": -32603, "message": "admin tool refused over HTTP: set CBM_ADMIN_API_KEY and pass x-admin-key to enable admin operations"}
+                }));
+            }
+            let args = inject_auth_headers(&headers, tool_name, &params.get("arguments").cloned().unwrap_or_default());
             tracing::info!(target: "cbm_http::rpc", tool = %tool_name, "tools/call dispatching");
             let result = cbm_mcp::server::call_tool(tool_name, &args);
             if result.is_error {
@@ -344,6 +378,39 @@ async fn handle_rpc(
     Json(Value::Object(resp))
 }
 
+/// Inject auth credentials from HTTP headers into tool args:
+///   - admin tools ← `x-admin-key`;
+///   - data tools ← `x-access-key`.
+fn inject_auth_headers(headers: &HeaderMap, tool_name: &str, args: &Value) -> Value {
+    let mut args = args.clone();
+    let header = if cbm_mcp::schema::is_admin_tool(tool_name) {
+        headers
+            .get("x-admin-key")
+            .and_then(|v| v.to_str().ok())
+            .map(|k| ("admin_key", k))
+    } else {
+        headers
+            .get("x-access-key")
+            .and_then(|v| v.to_str().ok())
+            .map(|k| ("access_key", k))
+    };
+    if let Some((key, value)) = header {
+        inject_arg(&mut args, key, value);
+    }
+    args
+}
+
+/// Insert a string arg into a JSON object (creating the object if needed).
+fn inject_arg(args: &mut Value, key: &str, value: &str) {
+    if let Some(obj) = args.as_object_mut() {
+        obj.insert(key.into(), Value::String(value.to_string()));
+    } else {
+        let mut m = serde_json::Map::new();
+        m.insert(key.into(), Value::String(value.to_string()));
+        *args = Value::Object(m);
+    }
+}
+
 /// 获取图谱 3D 布局数据。
 ///
 /// 返回指定项目的节点（带 3D 坐标、颜色、大小）和边，供前端渲染力导向图。
@@ -363,6 +430,7 @@ async fn handle_rpc(
 )]
 async fn handle_layout(
     Query(params): Query<LayoutParams>,
+    t: tenant::Tenant,
 ) -> Json<Value> {
     let project = &params.project;
     let max_nodes = params.max_nodes.unwrap_or(5000).min(100_000).max(10) as usize;
@@ -371,6 +439,15 @@ async fn handle_layout(
         target: "cbm_http::layout",
         project = %project, max_nodes, "GET /api/layout received"
     );
+
+    // Department enforcement: the project must be bound to the caller's tenant.
+    if !tenant::can_access(&t, project) {
+        tracing::warn!(target: "cbm_http::layout", project = %project, "forbidden: project not bound to tenant department");
+        return Json(json!({
+            "error": "forbidden: project not bound to your department",
+            "nodes": [], "edges": [], "total_nodes": 0
+        }));
+    }
 
     let store = match Store::open(project) {
         Ok(s) => s,
@@ -513,12 +590,16 @@ async fn handle_layout(
 )]
 async fn handle_repo_info(
     Query(params): Query<HashMap<String, String>>,
+    t: tenant::Tenant,
 ) -> Json<Value> {
     let project = params.get("project").map(|s| s.as_str()).unwrap_or("");
     tracing::info!(target: "cbm_http::repo", project = %project, "GET /api/repo-info received");
     if project.is_empty() {
         tracing::warn!(target: "cbm_http::repo", "missing project parameter");
         return Json(json!({"error": "missing project"}));
+    }
+    if !tenant::can_access(&t, project) {
+        return Json(json!({"error": "forbidden: project not bound to your department"}));
     }
 
     if let Ok(store) = Store::open(project) {
@@ -546,9 +627,9 @@ async fn handle_repo_info(
         (status = 200, description = "项目列表", body = ProjectsResponse),
     )
 )]
-async fn handle_projects() -> Json<Value> {
+async fn handle_projects(t: tenant::Tenant) -> Json<Value> {
     tracing::info!(target: "cbm_http::projects", "GET /api/projects received");
-    let names = match Store::list_project_names_in_cache() {
+    let all_names = match Store::list_project_names_in_cache() {
         Ok(n) => n,
         Err(e) => {
             tracing::error!(target: "cbm_http::projects", error = %e, "cannot read cache directory");
@@ -557,6 +638,27 @@ async fn handle_projects() -> Json<Value> {
                 "error": format!("cannot read cache directory: {}", e)
             }));
         }
+    };
+
+    // Department enforcement: only the tenant's bound projects are listed.
+    let names: Vec<String> = match &t.admin {
+        Some(t) => match cbm_admin::global() {
+            Some(admin) => match admin.list_projects_for(t.department_id) {
+                Ok(bound) => {
+                    let bound: std::collections::HashSet<String> =
+                        bound.into_iter().map(|r| r.project).collect();
+                    all_names.into_iter().filter(|n| bound.contains(n)).collect()
+                }
+                Err(e) => {
+                    return Json(json!({
+                        "projects": [],
+                        "error": format!("cannot list department projects: {e}")
+                    }))
+                }
+            },
+            None => Vec::new(),
+        },
+        None => all_names,
     };
 
     let mut projects: Vec<Value> = Vec::new();
@@ -603,12 +705,15 @@ async fn handle_projects() -> Json<Value> {
 )]
 async fn handle_tools_list() -> Json<Value> {
     tracing::info!(target: "cbm_http::tools", "GET /api/tools received");
-    let tools = cbm_mcp::schema::TOOLS;
-    let tools_list: Vec<Value> = tools
-        .iter()
+    let tools_list: Vec<Value> = cbm_mcp::schema::all_tools()
         .map(|t| {
+            let schema_json = if cbm_mcp::schema::is_admin_tool(t.name) {
+                t.input_schema.to_string()
+            } else {
+                cbm_mcp::schema::inject_access_key(t.input_schema)
+            };
             let input_schema: Value =
-                serde_json::from_str(t.input_schema).unwrap_or(json!({}));
+                serde_json::from_str(&schema_json).unwrap_or(json!({}));
             json!({
                 "name": t.name,
                 "title": t.title,
@@ -639,6 +744,7 @@ async fn handle_tools_list() -> Json<Value> {
 )]
 async fn handle_tool_call(
     State(_state): State<Arc<AppState>>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Json<Value> {
     let request: Value = serde_json::from_slice(&body).unwrap_or_default();
@@ -651,6 +757,19 @@ async fn handle_tool_call(
         return Json(json!({ "isError": true, "error": "missing 'tool' field" }));
     }
 
+    // Admin tools over HTTP are refused unless CBM_ADMIN_API_KEY is configured.
+    if cbm_mcp::schema::is_admin_tool(tool_name)
+        && cbm_admin::global()
+            .map(|a| a.cfg.admin_api_key.is_none())
+            .unwrap_or(true)
+    {
+        return Json(json!({
+            "isError": true,
+            "error": "admin tool refused over HTTP: set CBM_ADMIN_API_KEY and pass x-admin-key"
+        }));
+    }
+
+    let args = inject_auth_headers(&headers, tool_name, &args);
     let result = cbm_mcp::server::call_tool(tool_name, &args);
     if result.is_error {
         tracing::warn!(target: "cbm_http::tools", tool = %tool_name, "tool call returned error");
@@ -670,6 +789,270 @@ async fn handle_tool_call(
         "result": parsed,
         "structuredContent": result.structured_content,
     }))
+}
+
+/// 列出全部部门（admin，`x-admin-key`）。
+#[utoipa::path(
+    get,
+    path = "/api/admin/departments",
+    tag = "admin",
+    responses((status = 200, description = "部门列表（含密钥数量）")),
+)]
+async fn handle_admin_departments(headers: HeaderMap) -> Response {
+    if let Err(e) = tenant::require_admin(&headers).await {
+        return e.into_response();
+    }
+    match cbm_admin::global() {
+        Some(admin) => match admin.list_departments() {
+            Ok(depts) => Json(json!({"count": depts.len(), "departments": depts})).into_response(),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+                .into_response(),
+        },
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "admin store not initialised"})),
+        )
+            .into_response(),
+    }
+}
+
+/// 创建部门并签发首把 access_key（admin，`x-admin-key`；明文密钥仅返回一次）。
+#[utoipa::path(
+    post,
+    path = "/api/admin/departments",
+    tag = "admin",
+    request_body = serde_json::Value,
+    responses((status = 201, description = "创建结果 + 明文 access_key（仅此一次）")),
+)]
+async fn handle_admin_create_department(headers: HeaderMap, body: Bytes) -> Response {
+    if let Err(e) = tenant::require_admin(&headers).await {
+        return e.into_response();
+    }
+    let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let name = body.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let description = body.get("description").and_then(|v| v.as_str()).unwrap_or("");
+    if name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "name is required"})),
+        )
+            .into_response();
+    }
+    match cbm_admin::global() {
+        Some(admin) => match admin.create_department(name, description) {
+            Ok((dept, plain)) => (
+                StatusCode::CREATED,
+                Json(json!({
+                    "department": dept,
+                    "access_key": plain,
+                    "warning": "Store this key now — it is shown only once."
+                })),
+            )
+                .into_response(),
+            Err(e) => (
+                StatusCode::CONFLICT,
+                Json(json!({"error": e.to_string()})),
+            )
+                .into_response(),
+        },
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "admin store not initialised"})),
+        )
+            .into_response(),
+    }
+}
+
+/// 列出部门密钥（admin，`x-admin-key`；仅前缀，不含哈希）。
+#[utoipa::path(
+    get,
+    path = "/api/admin/departments/{id}/keys",
+    tag = "admin",
+    responses((status = 200, description = "密钥列表")),
+)]
+async fn handle_admin_list_keys(headers: HeaderMap, Path(id): Path<i64>) -> Response {
+    if let Err(e) = tenant::require_admin(&headers).await {
+        return e.into_response();
+    }
+    match cbm_admin::global() {
+        Some(admin) => match admin.list_keys(id) {
+            Ok(keys) => Json(json!({"count": keys.len(), "keys": keys})).into_response(),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+                .into_response(),
+        },
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "admin store not initialised"})),
+        )
+            .into_response(),
+    }
+}
+
+/// 重置部门密钥（admin，`x-admin-key`；新明文密钥仅返回一次）。
+#[utoipa::path(
+    post,
+    path = "/api/admin/departments/{id}/keys/reset",
+    tag = "admin",
+    responses((status = 200, description = "新 access_key（明文，仅此一次）")),
+)]
+async fn handle_admin_reset_key(headers: HeaderMap, Path(id): Path<i64>) -> Response {
+    if let Err(e) = tenant::require_admin(&headers).await {
+        return e.into_response();
+    }
+    let admin = match cbm_admin::global() {
+        Some(a) => a,
+        None => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": "admin store not initialised"})),
+            )
+                .into_response()
+        }
+    };
+    // Reset the department's most recent active key (if any).
+    let keys = match admin.list_keys(id) {
+        Ok(k) => k,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+                .into_response()
+        }
+    };
+    let Some(latest) = keys.into_iter().find(|k| !k.revoked) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "no active key to reset"})),
+        )
+            .into_response();
+    };
+    match admin.reset_key(id, latest.id) {
+        Ok(plain) => Json(json!({
+            "access_key": plain,
+            "warning": "Store this key now — the old key is revoked immediately."
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+/// 吊销部门密钥（admin，`x-admin-key`）。
+#[utoipa::path(
+    post,
+    path = "/api/admin/departments/{id}/keys/{key_id}/revoke",
+    tag = "admin",
+    responses((status = 200, description = "吊销结果")),
+)]
+async fn handle_admin_revoke_key(
+    headers: HeaderMap,
+    Path((id, key_id)): Path<(i64, i64)>,
+) -> Response {
+    if let Err(e) = tenant::require_admin(&headers).await {
+        return e.into_response();
+    }
+    match cbm_admin::global() {
+        Some(admin) => match admin.revoke_key(id, key_id) {
+            Ok(()) => Json(json!({"status": "revoked"})).into_response(),
+            Err(e) => (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": e.to_string()})),
+            )
+                .into_response(),
+        },
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "admin store not initialised"})),
+        )
+            .into_response(),
+    }
+}
+
+/// 列出项目→部门绑定（admin，`x-admin-key`）。
+#[utoipa::path(
+    get,
+    path = "/api/admin/projects",
+    tag = "admin",
+    responses((status = 200, description = "项目绑定列表")),
+)]
+async fn handle_admin_list_projects(headers: HeaderMap) -> Response {
+    if let Err(e) = tenant::require_admin(&headers).await {
+        return e.into_response();
+    }
+    match cbm_admin::global() {
+        Some(admin) => match admin.list_repositories() {
+            Ok(repos) => Json(json!({"count": repos.len(), "projects": repos})).into_response(),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+                .into_response(),
+        },
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "admin store not initialised"})),
+        )
+            .into_response(),
+    }
+}
+
+/// 绑定项目到部门（admin，`x-admin-key`）。
+#[utoipa::path(
+    put,
+    path = "/api/admin/projects/{project}",
+    tag = "admin",
+    request_body = serde_json::Value,
+    responses((status = 200, description = "绑定结果")),
+)]
+async fn handle_admin_bind_project(
+    headers: HeaderMap,
+    Path(project): Path<String>,
+    body: Bytes,
+) -> Response {
+    if let Err(e) = tenant::require_admin(&headers).await {
+        return e.into_response();
+    }
+    let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let department_id = match body.get("department_id").and_then(|v| v.as_i64()) {
+        Some(id) => id,
+        None => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": "department_id is required"})),
+            )
+                .into_response()
+        }
+    };
+    match cbm_admin::global() {
+        Some(admin) => match admin.register_repository(department_id, &project, "") {
+            Ok(()) => Json(json!({
+                "status": "bound",
+                "project": project,
+                "department_id": department_id
+            }))
+            .into_response(),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+                .into_response(),
+        },
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "admin store not initialised"})),
+        )
+            .into_response(),
+    }
 }
 
 async fn handle_api_fallback() -> Json<Value> {

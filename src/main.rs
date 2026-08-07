@@ -75,6 +75,24 @@ fn main() {
     };
     logging::init_logging(console_log, console_target);
 
+    // 初始化部门/access_key 管理库（db-compat-sdk，默认 sqlite cbm_admin.db）。
+    // 失败仅告警不退出：此后所有数据工具调用会 fail-closed（unauthorized），
+    // 直到管理员修正 CBM_DB_URL 后重启。
+    let admin_cfg = cbm_admin::Config::from_env();
+    match cbm_admin::init(&admin_cfg) {
+        Ok(db) => tracing::info!(
+            "admin store ready (db={}, auth_required={}, admin_api_key={})",
+            db.cfg.db_url,
+            db.cfg.auth_required,
+            if db.cfg.admin_api_key.is_some() { "set" } else { "unset" }
+        ),
+        Err(e) => tracing::warn!(
+            error = %e,
+            "admin store unavailable — department access keys cannot be verified; \
+             data tool calls will be rejected until CBM_DB_URL is fixed and the process restarted"
+        ),
+    }
+
     if explicit_cli {
         // CLI mode: `codebase-memory-mcp cli <tool> [--args-file <path>] [--flags...]`
         //
@@ -156,6 +174,29 @@ Usage:
   codebase-memory-mcp config [set|get|list] [key [value]]
 
 The default (no subcommand, no --ui) starts the MCP stdio server.
+
+Department access control (default: ENFORCED):
+  All data tool calls must carry a valid access_key (cbm_...) bound to a
+  department. Admin tools (admin_*) manage departments/keys/projects.
+
+Environment variables:
+  CBM_DB_URL           Relational DB for departments/access keys (default:
+                       sqlite <cache>/cbm_admin.db; mysql/postgres also work)
+  CBM_AUTH_REQUIRED    true|false — enforce access_key on every tool call
+                       (default true)
+  CBM_ADMIN_API_KEY    Key for admin operations. Over HTTP, admin APIs are
+                       refused when unset; stdio/CLI callers pass it as the
+                       admin_key argument.
+  CBM_CACHE_DIR        Knowledge-graph cache dir (default ~/.cache/...)
+  CBM_LOG_DIR          Log dir (default <cache>/logs)
+
+Bootstrap (first run):
+  1. set CBM_ADMIN_API_KEY and start the server
+  2. call admin_create_department {{"name":"<dept>","admin_key":"<key>"}}
+     → returns the department's plaintext access_key (shown once)
+  3. call admin_bind_project {{"project":"<proj>","department_id":<id>,
+     "admin_key":"<key>"}} to bind indexed projects to the department
+  4. clients call data tools with {{"access_key":"<key>", ...}}
 
 Subcommands:
   cli    One-shot tool invocation (same CLI API as C build)

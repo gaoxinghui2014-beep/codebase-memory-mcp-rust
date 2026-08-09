@@ -9,10 +9,13 @@ pub struct Model {
     /// codebase-memory project name (graph DB `<project>.db`).
     #[sea_orm(primary_key, auto_increment = false)]
     pub project: String,
-    pub department_id: i64,
+    /// Owning department for department-scoped projects (NULL for personal).
+    pub department_id: Option<i64>,
     /// Absolute repo path used at index time (informational).
     #[sea_orm(default_value = "")]
     pub root_path: String,
+    /// User that created/indexed this knowledge graph (NULL = legacy/admin).
+    pub owner_user_id: Option<i64>,
     pub indexed_at: Option<DateTimeWithTimeZone>,
     pub created_at: DateTimeWithTimeZone,
 }

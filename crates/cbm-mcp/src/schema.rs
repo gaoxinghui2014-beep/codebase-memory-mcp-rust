@@ -28,8 +28,13 @@ pub const OUTPUT_SCHEMA: &str = r#"{"type":"object","additionalProperties":true}
 /// Present so schema-driven clients (agents) know to pass the department key.
 pub const ACCESS_KEY_PROP: &str = r#"{"type":"string","description":"Department access key (cbm_...). Required when CBM_AUTH_REQUIRED=true. Issued via admin_create_department / the graph-ui Access tab."}"#;
 
-/// Inject the `access_key` property into a tool's inputSchema JSON (if not
-/// already present). Deterministic output; used by `tools/list`.
+/// The `user_token` property injected into every data tool's inputSchema —
+/// an optional login session (Bearer token) that personal-key holders present
+/// so their identity can be resolved for grants.
+pub const USER_TOKEN_PROP: &str = r#"{"type":"string","description":"Optional login session token (Bearer). Present when using a personal access_key shared with you — lets the server resolve your identity/roles for grant checks."}"#;
+
+/// Inject the `access_key` + `user_token` properties into a tool's inputSchema
+/// JSON (if not already present). Deterministic output; used by `tools/list`.
 pub fn inject_access_key(input_schema: &str) -> String {
     match serde_json::from_str::<serde_json::Value>(input_schema) {
         Ok(mut v) => {
@@ -40,6 +45,8 @@ pub fn inject_access_key(input_schema: &str) -> String {
                 if let Some(p) = props.as_object_mut() {
                     p.entry("access_key")
                         .or_insert_with(|| serde_json::from_str(ACCESS_KEY_PROP).unwrap());
+                    p.entry("user_token")
+                        .or_insert_with(|| serde_json::from_str(USER_TOKEN_PROP).unwrap());
                 }
             }
             v.to_string()
@@ -123,6 +130,196 @@ pub const ADMIN_TOOLS: &[ToolDef] = &[
         read_only: true,
         destructive: false,
         idempotent: true,
+        open_world: false,
+    },
+    ToolDef {
+        name: "admin_create_user",
+        title: "Create user",
+        description: "Create a login account (username unique, password ≥ 8 chars).",
+        input_schema: r#"{"type":"object","properties":{"username":{"type":"string"},"password":{"type":"string"},"display_name":{"type":"string","default":""},"admin_key":{"type":"string","description":"Admin key (CBM_ADMIN_API_KEY) when configured"}},"required":["username","password"]}"#,
+        read_only: false,
+        destructive: false,
+        idempotent: false,
+        open_world: false,
+    },
+    ToolDef {
+        name: "admin_list_users",
+        title: "List users",
+        description: "List all login accounts (admin view).",
+        input_schema: r#"{"type":"object","properties":{"admin_key":{"type":"string","description":"Admin key (CBM_ADMIN_API_KEY) when configured"}}}"#,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+    },
+    ToolDef {
+        name: "admin_delete_user",
+        title: "Delete user",
+        description: "Delete a login account (and its sessions).",
+        input_schema: r#"{"type":"object","properties":{"user_id":{"type":"integer"},"admin_key":{"type":"string","description":"Admin key (CBM_ADMIN_API_KEY) when configured"}},"required":["user_id"]}"#,
+        read_only: false,
+        destructive: true,
+        idempotent: false,
+        open_world: false,
+    },
+    ToolDef {
+        name: "admin_create_role",
+        title: "Create role",
+        description: "Create a named role (authorization target for key grants).",
+        input_schema: r#"{"type":"object","properties":{"name":{"type":"string"},"description":{"type":"string","default":""},"admin_key":{"type":"string","description":"Admin key (CBM_ADMIN_API_KEY) when configured"}},"required":["name"]}"#,
+        read_only: false,
+        destructive: false,
+        idempotent: false,
+        open_world: false,
+    },
+    ToolDef {
+        name: "admin_list_roles",
+        title: "List roles",
+        description: "List all roles (admin view).",
+        input_schema: r#"{"type":"object","properties":{"admin_key":{"type":"string","description":"Admin key (CBM_ADMIN_API_KEY) when configured"}}}"#,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+    },
+    ToolDef {
+        name: "admin_delete_role",
+        title: "Delete role",
+        description: "Delete a role (removes its user assignments).",
+        input_schema: r#"{"type":"object","properties":{"role_id":{"type":"integer"},"admin_key":{"type":"string","description":"Admin key (CBM_ADMIN_API_KEY) when configured"}},"required":["role_id"]}"#,
+        read_only: false,
+        destructive: true,
+        idempotent: false,
+        open_world: false,
+    },
+    ToolDef {
+        name: "admin_set_user_roles",
+        title: "Set user roles",
+        description: "Replace a user's role assignments.",
+        input_schema: r#"{"type":"object","properties":{"user_id":{"type":"integer"},"role_ids":{"type":"array","items":{"type":"integer"}},"admin_key":{"type":"string","description":"Admin key (CBM_ADMIN_API_KEY) when configured"}},"required":["user_id","role_ids"]}"#,
+        read_only: false,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+    },
+    ToolDef {
+        name: "admin_create_workspace",
+        title: "Create workspace",
+        description: "Create a department-scoped workspace (members must belong to the same department). The creator should be a department manager.",
+        input_schema: r#"{"type":"object","properties":{"department_id":{"type":"integer"},"name":{"type":"string"},"description":{"type":"string","default":""},"created_by":{"type":"integer","description":"User id of the creating manager"},"admin_key":{"type":"string","description":"Admin key (CBM_ADMIN_API_KEY) when configured"}},"required":["department_id","name","created_by"]}"#,
+        read_only: false,
+        destructive: false,
+        idempotent: false,
+        open_world: false,
+    },
+    ToolDef {
+        name: "admin_list_workspaces",
+        title: "List workspaces",
+        description: "List workspaces — all (default) or one department's.",
+        input_schema: r#"{"type":"object","properties":{"department_id":{"type":"integer","description":"Optional — restrict to one department"},"admin_key":{"type":"string","description":"Admin key (CBM_ADMIN_API_KEY) when configured"}}}"#,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+    },
+    ToolDef {
+        name: "admin_workspace_members_add",
+        title: "Add workspace members",
+        description: "Invite users into a workspace. Every user must belong to the workspace's department (enforced server-side).",
+        input_schema: r#"{"type":"object","properties":{"workspace_id":{"type":"integer"},"user_ids":{"type":"array","items":{"type":"integer"}},"admin_key":{"type":"string","description":"Admin key (CBM_ADMIN_API_KEY) when configured"}},"required":["workspace_id","user_ids"]}"#,
+        read_only: false,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+    },
+    ToolDef {
+        name: "admin_workspace_members_remove",
+        title: "Remove workspace member",
+        description: "Remove a user from a workspace.",
+        input_schema: r#"{"type":"object","properties":{"workspace_id":{"type":"integer"},"user_id":{"type":"integer"},"admin_key":{"type":"string","description":"Admin key (CBM_ADMIN_API_KEY) when configured"}},"required":["workspace_id","user_id"]}"#,
+        read_only: false,
+        destructive: true,
+        idempotent: false,
+        open_world: false,
+    },
+    ToolDef {
+        name: "admin_department_set_managers",
+        title: "Set department managers",
+        description: "Replace a department's manager set (部门主管). All user ids must exist.",
+        input_schema: r#"{"type":"object","properties":{"department_id":{"type":"integer"},"user_ids":{"type":"array","items":{"type":"integer"}},"admin_key":{"type":"string","description":"Admin key (CBM_ADMIN_API_KEY) when configured"}},"required":["department_id","user_ids"]}"#,
+        read_only: false,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+    },
+    ToolDef {
+        name: "admin_department_list_managers",
+        title: "List department managers",
+        description: "List the managers (部门主管) of a department.",
+        input_schema: r#"{"type":"object","properties":{"department_id":{"type":"integer"},"admin_key":{"type":"string","description":"Admin key (CBM_ADMIN_API_KEY) when configured"}},"required":["department_id"]}"#,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+    },
+    ToolDef {
+        name: "admin_create_invitation",
+        title: "Create invitation code",
+        description: "Create a single-use registration code (V1.2). Invitees register as active immediately (optionally into the given department); without a code they land as pending until approved. The code is returned as plaintext — share it with the invitee.",
+        input_schema: r#"{"type":"object","properties":{"department_id":{"type":"integer","description":"Optional department the invited user joins"},"expires_in_days":{"type":"integer","description":"Optional code lifetime in days"},"admin_key":{"type":"string","description":"Admin key (CBM_ADMIN_API_KEY) when configured"}}}"#,
+        read_only: false,
+        destructive: false,
+        idempotent: false,
+        open_world: false,
+    },
+    ToolDef {
+        name: "admin_list_invitations",
+        title: "List invitation codes",
+        description: "List all registration codes with their state (unused/used/expired).",
+        input_schema: r#"{"type":"object","properties":{"admin_key":{"type":"string","description":"Admin key (CBM_ADMIN_API_KEY) when configured"}}}"#,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+    },
+    ToolDef {
+        name: "admin_set_user_status",
+        title: "Set user status",
+        description: "Set an account's status: active | pending | disabled | rejected. Disabling/rejecting revokes all of the user's sessions immediately.",
+        input_schema: r#"{"type":"object","properties":{"user_id":{"type":"integer"},"status":{"type":"string","enum":["active","pending","disabled","rejected"]},"admin_key":{"type":"string","description":"Admin key (CBM_ADMIN_API_KEY) when configured"}},"required":["user_id","status"]}"#,
+        read_only: false,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+    },
+    ToolDef {
+        name: "admin_create_app",
+        title: "Register app client",
+        description: "Register an external application and issue its `cbm_app_` API key (V1.4). The plaintext key is returned exactly once. Scopes: graph:read | graph:search | graph:query. owner_user_id scopes the app to that user's personal graphs; department_id scopes it to that department's graphs.",
+        input_schema: r#"{"type":"object","properties":{"name":{"type":"string"},"scopes":{"type":"array","items":{"type":"string","enum":["graph:read","graph:search","graph:query"]}},"owner_user_id":{"type":"integer"},"department_id":{"type":"integer"},"admin_key":{"type":"string","description":"Admin key (CBM_ADMIN_API_KEY) when configured"}},"required":["name","scopes"]}"#,
+        read_only: false,
+        destructive: false,
+        idempotent: false,
+        open_world: false,
+    },
+    ToolDef {
+        name: "admin_list_apps",
+        title: "List app clients",
+        description: "List registered applications (key hashes omitted).",
+        input_schema: r#"{"type":"object","properties":{"admin_key":{"type":"string","description":"Admin key (CBM_ADMIN_API_KEY) when configured"}}}"#,
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+    },
+    ToolDef {
+        name: "admin_revoke_app",
+        title: "Revoke app client",
+        description: "Revoke an application's API key immediately (no replacement).",
+        input_schema: r#"{"type":"object","properties":{"app_id":{"type":"integer"},"admin_key":{"type":"string","description":"Admin key (CBM_ADMIN_API_KEY) when configured"}},"required":["app_id"]}"#,
+        read_only: false,
+        destructive: true,
+        idempotent: false,
         open_world: false,
     },
 ];
@@ -308,8 +505,8 @@ mod tests {
     }
 
     #[test]
-    fn has_seven_admin_tools() {
-        assert_eq!(ADMIN_TOOLS.len(), 7);
+    fn has_twenty_six_admin_tools() {
+        assert_eq!(ADMIN_TOOLS.len(), 26);
         for expected in [
             "admin_create_department",
             "admin_list_departments",
@@ -318,6 +515,18 @@ mod tests {
             "admin_revoke_key",
             "admin_bind_project",
             "admin_list_projects",
+            "admin_create_workspace",
+            "admin_list_workspaces",
+            "admin_workspace_members_add",
+            "admin_workspace_members_remove",
+            "admin_department_set_managers",
+            "admin_department_list_managers",
+            "admin_create_invitation",
+            "admin_list_invitations",
+            "admin_set_user_status",
+            "admin_create_app",
+            "admin_list_apps",
+            "admin_revoke_app",
         ] {
             assert!(is_admin_tool(expected), "missing admin tool {}", expected);
         }

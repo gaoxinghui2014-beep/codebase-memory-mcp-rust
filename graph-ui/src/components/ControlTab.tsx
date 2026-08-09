@@ -1,79 +1,48 @@
+/* ControlTab (F2.3 重构) — 运行控制：进程状态药丸卡 + 日志着色。
+ * 视觉对齐 testhub 设计语言（语义色、圆角卡片、细滚动条）。
+ */
 import { useState, useEffect, useCallback } from "react";
+import { Activity, Cpu, HardDrive, ScrollText } from "lucide-react";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { GradientStatCard, StatusPill } from "./ui/feedback";
 import type { ProcessInfo } from "../lib/types";
 import { useUiMessages } from "../lib/i18n";
 
-/* ── Gauge component ────────────────────────────────────── */
-
-function Gauge({ label, value, max, unit, color }: {
-  label: string; value: number; max: number; unit: string; color: string;
-}) {
-  const pct = Math.min(100, (value / max) * 100);
-  return (
-    <div className="flex-1 rounded-xl border border-border/30 bg-white/[0.02] p-4">
-      <p className="text-[10px] text-foreground/25 uppercase tracking-widest mb-2">{label}</p>
-      <p className={`text-[20px] font-semibold tabular-nums ${color}`}>
-        {value.toFixed(1)}<span className="text-[11px] text-foreground/30 ml-1">{unit}</span>
-      </p>
-      <div className="mt-2 h-1.5 rounded-full bg-white/[0.05] overflow-hidden">
-        <div
-          className="h-full rounded-full transition-all duration-500"
-          style={{ width: `${pct}%`, backgroundColor: pct > 80 ? "#e05252" : pct > 50 ? "#eab308" : "#1DA27E" }}
-        />
-      </div>
-    </div>
-  );
-}
-
-/* ── Process card ───────────────────────────────────────── */
-
-function ProcessCard({ proc, selected, onSelect }: {
-  proc: ProcessInfo; selected: boolean;
-  onSelect: () => void;
-}) {
+function ProcessCard({ proc, selected, onSelect }: { proc: ProcessInfo; selected: boolean; onSelect: () => void }) {
   const t = useUiMessages();
   return (
     <button
       onClick={onSelect}
-      className={`w-full text-left rounded-xl border p-4 transition-all ${
-        selected
-          ? "border-primary/40 bg-primary/5"
-          : "border-border/30 bg-white/[0.02] hover:bg-white/[0.04]"
-      }`}
+      className="w-full text-left relative rounded-xl border bg-card p-4 transition-all pl-5"
+      style={{ borderColor: selected ? "var(--color-primary)" : "var(--color-border)" }}
     >
-      <div className="flex items-start justify-between mb-2">
-        <div className="flex items-center gap-2">
-          <span className={`w-2 h-2 rounded-full ${proc.is_self ? "bg-primary animate-pulse" : "bg-emerald-400"}`} />
-          <span className="text-[12px] font-semibold text-foreground/80">
-            PID {proc.pid}
-          </span>
-          {proc.is_self && (
-            <span className="text-[9px] px-1.5 py-0.5 rounded bg-primary/15 text-primary font-medium">{t.control.thisProcess}</span>
-          )}
-        </div>
+      {selected && (
+        <span className="absolute left-0 top-4 bottom-4 w-[3px] rounded-r-full" style={{ background: "var(--color-primary)" }} />
+      )}
+      <div className="flex items-center gap-2 mb-2">
+        <StatusPill tone={proc.is_self ? "info" : "success"}>
+          {proc.is_self ? t.control.thisProcess : "运行中"}
+        </StatusPill>
+        <span className="text-[12px] font-semibold font-mono">PID {proc.pid}</span>
       </div>
-
       <div className="grid grid-cols-3 gap-3 mb-2">
         <div>
-          <p className="text-[9px] text-foreground/20 uppercase">CPU</p>
-          <p className="text-[13px] font-semibold tabular-nums text-foreground/70">{proc.cpu.toFixed(1)}%</p>
+          <p className="text-[9px] uppercase text-muted-foreground">CPU</p>
+          <p className="text-[13px] font-semibold tabular-nums">{proc.cpu.toFixed(1)}%</p>
         </div>
         <div>
-          <p className="text-[9px] text-foreground/20 uppercase">RAM</p>
-          <p className="text-[13px] font-semibold tabular-nums text-foreground/70">{proc.rss_mb.toFixed(0)} MB</p>
+          <p className="text-[9px] uppercase text-muted-foreground">RAM</p>
+          <p className="text-[13px] font-semibold tabular-nums">{proc.rss_mb.toFixed(0)} MB</p>
         </div>
         <div>
-          <p className="text-[9px] text-foreground/20 uppercase">{t.control.uptime}</p>
-          <p className="text-[13px] font-semibold tabular-nums text-foreground/70">{proc.elapsed}</p>
+          <p className="text-[9px] uppercase text-muted-foreground">{t.control.uptime}</p>
+          <p className="text-[13px] font-semibold tabular-nums">{proc.elapsed}</p>
         </div>
       </div>
-
-      <p className="text-[10px] text-foreground/15 font-mono truncate">{proc.command}</p>
+      <p className="text-[10px] text-muted-foreground font-mono truncate">{proc.command}</p>
     </button>
   );
 }
-
-/* ── Log viewer ─────────────────────────────────────────── */
 
 function LogViewer() {
   const t = useUiMessages();
@@ -87,21 +56,21 @@ function LogViewer() {
         setLines(data.lines ?? []);
       } catch { /* ignore */ }
     }, 2000);
-    /* Initial fetch */
-    fetch("/api/logs?lines=200").then(r => r.json()).then(d => setLines(d.lines ?? [])).catch(() => {});
+    fetch("/api/logs?lines=200").then((r) => r.json()).then((d) => setLines(d.lines ?? [])).catch(() => {});
     return () => clearInterval(poll);
   }, []);
 
   return (
-    <div className="rounded-xl border border-border/30 bg-black/30 overflow-hidden">
-      <div className="px-4 py-2 border-b border-border/20">
-        <span className="text-[11px] font-medium text-foreground/40">{t.control.processLogs}</span>
-        <span className="text-[10px] text-foreground/15 ml-2">{lines.length} lines</span>
+    <div className="rounded-xl border border-border/40 bg-black/30 overflow-hidden">
+      <div className="px-4 py-2 border-b border-border/20 flex items-center gap-2">
+        <ScrollText className="w-3.5 h-3.5 text-muted-foreground" />
+        <span className="text-[11px] font-medium text-muted-foreground">{t.control.processLogs}</span>
+        <span className="text-[10px] text-muted-foreground/60 ml-auto">{lines.length} 行</span>
       </div>
       <ScrollArea className="h-[400px]">
         <div className="p-3 font-mono text-[10px] leading-relaxed">
           {lines.length === 0 ? (
-            <p className="text-foreground/15 text-center py-8">{t.control.noLogs}</p>
+            <p className="text-muted-foreground/50 text-center py-8">{t.control.noLogs}</p>
           ) : (
             lines.map((line, i) => {
               const isErr = line.includes("level=error");
@@ -109,9 +78,8 @@ function LogViewer() {
               return (
                 <div
                   key={i}
-                  className={`py-[1px] ${
-                    isErr ? "text-red-400/70" : isWarn ? "text-yellow-400/60" : "text-foreground/30"
-                  }`}
+                  className="py-[1px]"
+                  style={{ color: isErr ? "var(--color-danger)" : isWarn ? "var(--color-warning)" : "var(--color-text-muted)" }}
                 >
                   {line}
                 </div>
@@ -123,8 +91,6 @@ function LogViewer() {
     </div>
   );
 }
-
-/* ── Main Control Tab ───────────────────────────────────── */
 
 export function ControlTab() {
   const t = useUiMessages();
@@ -151,56 +117,44 @@ export function ControlTab() {
     return () => clearInterval(interval);
   }, [fetchProcesses]);
 
-  /* Aggregates */
   const totalCpu = processes.reduce((s, p) => s + p.cpu, 0);
   const totalRam = processes.reduce((s, p) => s + p.rss_mb, 0);
 
   return (
     <ScrollArea className="h-full">
       <div className="p-8 max-w-4xl mx-auto">
-        <h2 className="text-[15px] font-semibold text-foreground/80 mb-6">{t.control.panel}</h2>
+        <h2 className="text-[15px] font-semibold mb-6" style={{ fontFamily: "var(--font-display)" }}>{t.control.panel}</h2>
 
-        {/* Aggregate gauges */}
-        <div className="flex gap-4 mb-8">
-          <Gauge label={t.control.totalCpu} value={totalCpu} max={100 * processes.length || 100} unit="%" color="text-foreground/80" />
-          <Gauge label={t.control.totalRam} value={totalRam} max={4096} unit="MB" color="text-foreground/80" />
-          <Gauge label={t.control.processes} value={processes.length} max={10} unit="" color="text-primary" />
-          <Gauge label={t.control.selfRam} value={selfMetrics.rss_mb} max={2048} unit="MB" color="text-primary" />
+        {/* 统计卡（渐变图标底） */}
+        <div className="flex gap-4 mb-8 flex-wrap">
+          <GradientStatCard label={t.control.totalCpu} value={totalCpu.toFixed(1)} unit="%" icon={<Cpu className="w-5 h-5" />} gradientIndex={0} />
+          <GradientStatCard label={t.control.totalRam} value={totalRam.toFixed(0)} unit="MB" icon={<HardDrive className="w-5 h-5" />} gradientIndex={2} />
+          <GradientStatCard label={t.control.processes} value={processes.length} icon={<Activity className="w-5 h-5" />} gradientIndex={1} />
+          <GradientStatCard label={t.control.selfRam} value={selfMetrics.rss_mb.toFixed(0)} unit="MB" icon={<HardDrive className="w-5 h-5" />} gradientIndex={3} />
         </div>
 
-        {/* Process grid */}
+        {/* 进程列表 */}
         <div className="mb-8">
           <div className="flex items-center justify-between mb-4">
-            <h3 className="text-[13px] font-medium text-foreground/50">
-              {t.control.activeProcesses}
-            </h3>
-            <button
-              onClick={fetchProcesses}
-              className="text-[11px] text-primary/60 hover:text-primary transition-colors"
-            >
-              {t.common.refresh}
-            </button>
+            <h3 className="text-[13px] font-medium text-muted-foreground">{t.control.activeProcesses}</h3>
+            <button onClick={fetchProcesses} className="text-[11px] text-primary/70 hover:text-primary transition-colors">{t.common.refresh}</button>
           </div>
-
           {processes.length === 0 ? (
-            <p className="text-foreground/20 text-[12px] text-center py-8">{t.control.noProcesses}</p>
+            <p className="text-muted-foreground/50 text-[12px] text-center py-8">{t.control.noProcesses}</p>
           ) : (
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
               {processes.map((p) => (
-                <ProcessCard
-                  key={p.pid}
-                  proc={p}
-                  selected={selectedPid === p.pid}
-                  onSelect={() => setSelectedPid(selectedPid === p.pid ? null : p.pid)}
-                />
+                <ProcessCard key={p.pid} proc={p} selected={selectedPid === p.pid} onSelect={() => setSelectedPid(selectedPid === p.pid ? null : p.pid)} />
               ))}
             </div>
           )}
         </div>
 
-        {/* Log viewer */}
+        {/* 日志 */}
         <LogViewer />
       </div>
     </ScrollArea>
   );
 }
+
+export default ControlTab;

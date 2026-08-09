@@ -74,6 +74,10 @@ export const messages = {
       thisProcess: "THIS",
       uptime: "Uptime",
     },
+    audit: {
+      title: "Audit Log",
+      actor: "Actor",
+    },
   },
   zh: {
     tabs: {
@@ -146,6 +150,10 @@ export const messages = {
       thisProcess: "本进程",
       uptime: "运行时间",
     },
+    audit: {
+      title: "审计日志",
+      actor: "操作者",
+    },
   },
 } as const;
 
@@ -200,4 +208,11 @@ export function useUiMessages(): UiMessages {
   }, []);
 
   return messages[lang];
+}
+
+/** Set the UI language imperatively (F1.4 — driven by the settings store). */
+export function setUiLanguage(lang: UiLanguage) {
+  cachedLanguage = lang;
+  languageLoaded = true;
+  for (const listener of languageListeners) listener(lang);
 }

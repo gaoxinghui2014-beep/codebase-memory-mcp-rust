@@ -11,6 +11,7 @@ use axum::{
     body::Bytes,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
+    middleware as axum_mw,
     response::{Html, IntoResponse, Json, Response},
     routing::{delete, get, post, put},
     Router,
@@ -23,9 +24,14 @@ use std::collections::HashMap;
 use utoipa::{OpenApi, ToSchema};
 use utoipa_scalar::{Scalar, Servable};
 
+pub mod account;
+pub mod apps_http;
+pub mod audit;
+pub mod middleware;
+pub mod org;
 pub mod tenant;
 pub mod ui;
-
+pub mod v1;
 struct AppState {}
 
 /// OpenAPI 文档聚合：把对外暴露的接口（paths）和数据结构（schemas）登记进来，
@@ -83,6 +89,28 @@ pub async fn run(port: u16) -> anyhow::Result<()> {
     ui::mark_started();
 
     let app = Router::new()
+        // Login accounts & personal knowledge graphs.
+        .route("/api/auth/login", post(account::handle_login))
+        .route("/api/auth/register", post(account::handle_register))
+        .route("/api/auth/logout", post(account::handle_logout))
+        .route("/api/auth/me", get(account::handle_me))
+        .route("/api/auth/change-password", post(account::handle_change_password))
+        .route("/api/my/projects", get(account::handle_my_projects))
+        .route("/api/my/keys", get(account::handle_my_keys).post(account::handle_create_key))
+        .route("/api/my/keys/:id/projects", post(account::handle_rebind_key))
+        .route("/api/my/keys/:id/grants", get(account::handle_list_grants).post(account::handle_add_grant))
+        .route("/api/my/keys/:id/grants/:gid", delete(account::handle_revoke_grant))
+        .route("/api/my/keys/:id/reset", post(account::handle_reset_key))
+        .route("/api/my/keys/:id/revoke", post(account::handle_revoke_key))
+        .route("/api/directory", get(account::handle_directory))
+        // Organization (V1.1): workspaces & department managers (bearer).
+        .route("/api/org/me", get(org::handle_org_me))
+        .route("/api/org/workspaces", get(org::handle_list_workspaces).post(org::handle_create_workspace))
+        .route("/api/org/workspaces/:id", get(org::handle_workspace_detail).delete(org::handle_delete_workspace))
+        .route("/api/org/workspaces/:id/members", get(org::handle_workspace_members).post(org::handle_add_workspace_members))
+        .route("/api/org/workspaces/:id/members/:uid", delete(org::handle_remove_workspace_member))
+        .route("/api/org/departments/:id/users", get(org::handle_department_users))
+        .route("/api/org/invitations", get(org::handle_org_list_invitations).post(org::handle_org_create_invitation))
         // Department / access-key admin API (x-admin-key protected).
         .route("/api/admin/departments", get(handle_admin_departments).post(handle_admin_create_department))
         .route("/api/admin/departments/:id/keys", get(handle_admin_list_keys))
@@ -90,6 +118,30 @@ pub async fn run(port: u16) -> anyhow::Result<()> {
         .route("/api/admin/departments/:id/keys/:key_id/revoke", post(handle_admin_revoke_key))
         .route("/api/admin/projects", get(handle_admin_list_projects))
         .route("/api/admin/projects/:project", put(handle_admin_bind_project))
+        .route("/api/admin/users", get(account::handle_admin_list_users).post(account::handle_admin_create_user))
+        .route("/api/admin/users/pending", get(account::handle_admin_pending_users))
+        .route("/api/admin/users/:id", delete(account::handle_admin_delete_user))
+        .route("/api/admin/users/:id/status/:action", post(account::handle_admin_user_action))
+        .route("/api/admin/users/:id/roles", post(account::handle_admin_set_user_roles))
+        .route("/api/admin/invitations", get(account::handle_admin_list_invitations).post(account::handle_admin_create_invitation))
+        .route("/api/admin/roles", get(account::handle_admin_list_roles).post(account::handle_admin_create_role))
+        .route("/api/admin/roles/:id", delete(account::handle_admin_delete_role))
+        .route("/api/admin/departments/:id/managers", get(org::handle_admin_department_managers).post(org::handle_admin_set_department_managers))
+        .route("/api/admin/users/:id/department", post(org::handle_admin_set_user_department))
+        // App clients (V1.4, x-admin-key).
+        .route("/api/admin/apps", get(apps_http::handle_admin_list_apps).post(apps_http::handle_admin_create_app))
+        .route("/api/admin/apps/:id", delete(apps_http::handle_admin_revoke_app))
+        // Versioned REST data surface for external apps (V1.4, x-api-key: cbm_app_…).
+        .route("/api/v1/openapi.yaml", get(v1::openapi_spec))
+        .route("/api/v1/projects", get(v1::list_projects))
+        .route("/api/v1/projects/:project/status", get(v1::index_status))
+        .route("/api/v1/projects/:project/search", get(v1::search))
+        .route("/api/v1/projects/:project/query", post(v1::query))
+        .route("/api/v1/projects/:project/layout", get(v1::layout))
+        // Audit (V1.3): admin global / manager scoped / self.
+        .route("/api/admin/audit", get(audit::handle_admin_audit))
+        .route("/api/org/audit", get(audit::handle_org_audit))
+        .route("/api/my/audit", get(audit::handle_my_audit))
         .route("/rpc", post(handle_rpc))
         .route("/api/projects", get(handle_projects))
         .route("/api/layout", get(handle_layout))
@@ -108,6 +160,10 @@ pub async fn run(port: u16) -> anyhow::Result<()> {
         .route("/api/processes", get(ui::handle_processes))
         .route("/api/ui-config", get(ui::handle_ui_config))
         .route("/api/*path", get(handle_api_fallback))
+        // Apply rate limiting to the data surface (V1.3).
+        .layer(axum_mw::from_fn(middleware::limit))
+        // Observability (V1.3): Prometheus exposition. Not rate-limited.
+        .route("/metrics", get(handle_metrics))
         // 交互式 API 文档（Scalar），访问 /apidocs。
         .merge(Scalar::with_url("/apidocs", ApiDoc::openapi()))
         .fallback(get(handle_static))
@@ -392,22 +448,26 @@ async fn handle_rpc(
 
 /// Inject auth credentials from HTTP headers into tool args:
 ///   - admin tools ← `x-admin-key`;
-///   - data tools ← `x-access-key`.
+///   - data tools ← `x-access-key` + `Authorization: Bearer` (user_token).
 pub(crate) fn inject_auth_headers(headers: &HeaderMap, tool_name: &str, args: &Value) -> Value {
     let mut args = args.clone();
-    let header = if cbm_mcp::schema::is_admin_tool(tool_name) {
-        headers
+    if cbm_mcp::schema::is_admin_tool(tool_name) {
+        if let Some(k) = headers
             .get("x-admin-key")
             .and_then(|v| v.to_str().ok())
-            .map(|k| ("admin_key", k))
+        {
+            inject_arg(&mut args, "admin_key", k);
+        }
     } else {
-        headers
+        if let Some(k) = headers
             .get("x-access-key")
             .and_then(|v| v.to_str().ok())
-            .map(|k| ("access_key", k))
-    };
-    if let Some((key, value)) = header {
-        inject_arg(&mut args, key, value);
+        {
+            inject_arg(&mut args, "access_key", k);
+        }
+        if let Some(t) = crate::tenant::bearer_token(headers) {
+            inject_arg(&mut args, "user_token", &t);
+        }
     }
     args
 }
@@ -1070,6 +1130,16 @@ async fn handle_admin_bind_project(
 async fn handle_api_fallback() -> Json<Value> {
     tracing::warn!(target: "cbm_http", "GET /api/* hit unimplemented fallback endpoint");
     Json(json!({ "error": "endpoint not implemented" }))
+}
+
+/// `GET /metrics` — Prometheus exposition (V1.3).
+async fn handle_metrics() -> Response {
+    (
+        StatusCode::OK,
+        [("content-type", "text/plain; version=0.0.4")],
+        middleware::metrics_text(),
+    )
+        .into_response()
 }
 
 async fn handle_static() -> (StatusCode, Html<&'static str>) {

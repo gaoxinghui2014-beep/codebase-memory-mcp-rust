@@ -1,8 +1,10 @@
 import { useMemo, useState, useCallback, useEffect, useRef } from "react";
+import { Boxes, FileCode2, GitBranch, Network } from "lucide-react";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { useProjects } from "../hooks/useProjects";
 import { colorForLabel } from "../lib/colors";
 import { useUiMessages } from "../lib/i18n";
+import { Empty, GradientStatCard } from "./ui/feedback";
 
 interface StatsTabProps {
   onSelectProject: (project: string) => void;
@@ -166,7 +168,7 @@ function joinPath(base: string, dir: string): string {
   return `${base.replace(/[\\/]+$/, "")}${slash}${dir}`;
 }
 
-function CreateIndexModal({ onClose, onCreated }: { onClose: () => void; onCreated: () => void }) {
+export function CreateIndexModal({ onClose, onCreated }: { onClose: () => void; onCreated: () => void }) {
   const t = useUiMessages();
   const [currentPath, setCurrentPath] = useState("");
   const [dirs, setDirs] = useState<string[]>([]);
@@ -519,39 +521,36 @@ export function StatsTab({ onSelectProject }: StatsTabProps) {
 
   return (
     <ScrollArea className="h-full">
-      <div className="p-8 max-w-3xl mx-auto">
+      <div className="p-8 max-w-4xl mx-auto">
+        {/* 统计卡（渐变图标底） */}
         {projects.length > 0 && (
-          <div className="flex gap-4 mb-8">
-            {[
-              { label: t.tabs.projects, value: aggregate.projects, color: "text-primary" },
-              { label: t.projects.nodes, value: aggregate.nodes, color: "text-foreground/80" },
-              { label: t.projects.edges, value: aggregate.edges, color: "text-foreground/80" },
-            ].map((s) => (
-              <div key={s.label} className="flex-1 rounded-xl border border-border/30 bg-white/[0.02] p-4">
-                <p className="text-[10px] text-foreground/25 uppercase tracking-widest mb-1">{s.label}</p>
-                <p className={`text-[22px] font-semibold tabular-nums ${s.color}`}>{s.value.toLocaleString()}</p>
-              </div>
-            ))}
+          <div className="flex gap-4 mb-8 flex-wrap">
+            <GradientStatCard label={t.tabs.projects} value={aggregate.projects} icon={<Boxes className="w-5 h-5" />} gradientIndex={0} />
+            <GradientStatCard label={t.projects.nodes} value={aggregate.nodes.toLocaleString()} icon={<Network className="w-5 h-5" />} gradientIndex={1} />
+            <GradientStatCard label={t.projects.edges} value={aggregate.edges.toLocaleString()} icon={<GitBranch className="w-5 h-5" />} gradientIndex={2} />
           </div>
         )}
 
         {indexing && <IndexProgress onDone={() => { setIndexing(false); refresh(); }} />}
 
         <div className="flex items-center justify-between mb-6">
-          <h2 className="text-[15px] font-semibold text-foreground/80">{t.projects.indexedProjects}</h2>
+          <h2 className="text-[15px] font-semibold" style={{ fontFamily: "var(--font-display)" }}>{t.projects.indexedProjects}</h2>
           <div className="flex items-center gap-2">
             <button onClick={() => setShowModal(true)} className="px-3 py-1.5 rounded-lg bg-primary/15 hover:bg-primary/25 text-primary text-[12px] font-medium transition-all">+ {t.index.newIndex}</button>
             <button onClick={refresh} disabled={loading} className="px-3 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.07] text-[12px] text-foreground/40 font-medium transition-all disabled:opacity-30">{loading ? "..." : t.common.refresh}</button>
           </div>
         </div>
 
-        {error && <div className="rounded-xl border border-destructive/20 bg-destructive/5 p-4 mb-6"><p className="text-destructive text-[13px]">{error}</p></div>}
+        {error && <div className="rounded-xl border border-[var(--color-danger)]/30 bg-[var(--color-danger-soft)] p-4 mb-6"><p className="text-[var(--color-danger)] text-[13px]">{error}</p></div>}
 
         {!loading && projects.length === 0 && !error && (
-          <div className="text-center py-20">
-            <p className="text-foreground/25 text-[13px] mb-2">{t.projects.noIndexedProjects}</p>
-            <button onClick={() => setShowModal(true)} className="px-4 py-2 rounded-lg bg-primary/15 hover:bg-primary/25 text-primary text-[12px] font-medium transition-all">{t.projects.indexFirstRepository}</button>
-          </div>
+          <Empty
+            icon={<FileCode2 className="w-7 h-7" />}
+            title={t.projects.noIndexedProjects}
+            action={
+              <button onClick={() => setShowModal(true)} className="px-4 py-2 rounded-lg bg-primary/15 hover:bg-primary/25 text-primary text-[12px] font-medium transition-all">{t.projects.indexFirstRepository}</button>
+            }
+          />
         )}
 
         <div className="space-y-3">
@@ -559,30 +558,38 @@ export function StatsTab({ onSelectProject }: StatsTabProps) {
             const totalNodes = p.schema?.node_labels?.reduce((s, l) => s + l.count, 0) ?? 0;
             const totalEdges = p.schema?.edge_types?.reduce((s, t) => s + t.count, 0) ?? 0;
             return (
-              <div key={p.project.name} className="rounded-xl border border-border/30 bg-white/[0.02] hover:bg-white/[0.035] transition-all p-5">
-                <div className="flex items-start justify-between gap-3 mb-3">
+              <div
+                key={p.project.name}
+                className="relative rounded-xl border border-border/40 bg-card p-5 transition-all hover:border-primary/40 hover:shadow-sm"
+              >
+                {/* 左强调轨 */}
+                <span
+                  className="absolute left-0 top-4 bottom-4 w-[3px] rounded-r-full"
+                  style={{ background: `var(--color-primary)` }}
+                />
+                <div className="flex items-start justify-between gap-3 mb-3 pl-2">
                   <div className="min-w-0 flex items-start gap-2.5">
                     <div className="mt-1.5"><HealthDot name={p.project.name} /></div>
                     <div className="min-w-0">
-                      <h3 className="text-[14px] font-semibold text-foreground/90 mb-0.5">{p.project.name}</h3>
-                      <p className="text-[11px] text-foreground/20 font-mono truncate">{p.project.root_path}</p>
+                      <h3 className="text-[14px] font-semibold mb-0.5">{p.project.name}</h3>
+                      <p className="text-[11px] text-muted-foreground font-mono truncate">{p.project.root_path}</p>
                     </div>
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0">
                     <AdrButton project={p.project.name} />
                     <button onClick={() => onSelectProject(p.project.name)} className="px-3 py-1.5 rounded-lg bg-primary/15 hover:bg-primary/25 text-primary text-[12px] font-medium transition-all">{t.projects.viewGraph}</button>
-                    <button onClick={() => deleteProject(p.project.name)} className="px-2 py-1.5 rounded-lg hover:bg-destructive/10 text-foreground/20 hover:text-destructive text-[12px] transition-all" title={t.projects.deleteTitle}>✕</button>
+                    <button onClick={() => deleteProject(p.project.name)} className="px-2 py-1.5 rounded-lg hover:bg-[var(--color-danger-soft)] text-muted-foreground hover:text-[var(--color-danger)] text-[12px] transition-all" title={t.projects.deleteTitle}>✕</button>
                   </div>
                 </div>
                 {p.schema && (
                   <>
-                    <div className="flex gap-6 text-[12px] text-foreground/30 mb-3">
-                      <span><strong className="text-foreground/55 tabular-nums">{totalNodes.toLocaleString()}</strong> {t.projects.nodes}</span>
-                      <span><strong className="text-foreground/55 tabular-nums">{totalEdges.toLocaleString()}</strong> {t.projects.edges}</span>
+                    <div className="flex gap-6 text-[12px] text-muted-foreground mb-3 pl-2">
+                      <span><strong className="text-foreground/70 tabular-nums">{totalNodes.toLocaleString()}</strong> {t.projects.nodes}</span>
+                      <span><strong className="text-foreground/70 tabular-nums">{totalEdges.toLocaleString()}</strong> {t.projects.edges}</span>
                     </div>
-                    <div className="flex flex-wrap gap-1">
+                    <div className="flex flex-wrap gap-1 pl-2">
                       {p.schema.node_labels?.map((l) => (
-                        <span key={l.label} className="inline-flex items-center gap-1 px-1.5 py-[2px] rounded-md text-[10px] font-medium" style={{ backgroundColor: colorForLabel(l.label) + "10", color: colorForLabel(l.label) + "bb" }}>
+                        <span key={l.label} className="inline-flex items-center gap-1 px-1.5 py-[2px] rounded-md text-[10px] font-medium" style={{ backgroundColor: colorForLabel(l.label) + "1a", color: colorForLabel(l.label) }}>
                           <span className="w-[4px] h-[4px] rounded-full" style={{ backgroundColor: colorForLabel(l.label) }} />
                           {l.label} {l.count.toLocaleString()}
                         </span>

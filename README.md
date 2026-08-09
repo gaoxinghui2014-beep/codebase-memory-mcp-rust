@@ -283,3 +283,18 @@ graph-ui（Projects / Control 页）依赖的 `/api/*` 端点已全部由 Rust �
 | `/api/ui-config` | GET | UI 配置：`{lang, upstream_issues_url}`（语言按 Accept-Language 识别） |
 
 > 数据类端点（project-health / adr / index / project DELETE）沿用部门鉴权：需 `x-department-id` + `x-access-key` 头（或 open 模式）；ADR 持久化于各项目图谱库新增的 `adr` 表（`CREATE TABLE IF NOT EXISTS`，存量库自动升级），MCP `manage_adr` 工具同步从 stub 改为真实读写。
+
+## 登录态 · 个人知识图谱 · 密钥分享授权
+
+登录用户可创建自己的知识图谱、签发访问密钥，并将密钥**分享授权**给部门 / 角色 / 个人。
+
+### 模型
+
+- **账号**：`users`（用户名+Argon2id 密码）+ `user_sessions`（`cbm_ut_` Bearer token，只存 SHA-256，30 天 TTL）。`POST /api/auth/login` → `{token, user, expires_in_days}`。
+- **个人图谱**：登录用户经 `/api/index`（携带 `Authorization: Bearer`）索引本地目录，项目归属自己（`repositories.owner_user_id`）；`GET /api/my/projects` 查看。
+- **个人密钥**：`POST /api/my/keys {project_ids}` 为我的项目签发密钥（明文仅返回一次）；`key_projects` 限定可访问项目。
+- **分享授权**：`POST /api/my/keys/:id/grants {grant_type: department|role|user, target_id}` —— 将密钥授权给部门 / 角色（`roles` + `user_roles`，管理员维护）/ 个人；`DELETE .../grants/:gid` 撤销。
+- **使用校验**（`resolve_presenter`）：个人密钥 → 必须登录且为 owner 或命中授权（user/role/department）；部门密钥（owner 为空，ASA/legacy）→ 维持原部门校验，**外部集成不受影响**。
+- **创建与访问分离**：`access_key` 只控制**知识图谱的访问/检索**（读），不控制创建——`index_repository` 与 `/api/index` 是**开放**操作，无需密钥/登录即可创建图谱；带凭据时凭据仅用于归属（登录用户 → owner，部门密钥 → 部门绑定），未归属图谱可由管理员绑定部门或由登录用户重新索引认领。
+- **管理**：`CBM_ADMIN_API_KEY` 继续管系统 —— `/api/admin/users`（建/删用户、分配角色）、`/api/admin/roles`（建/删角色）、部门与项目绑定（现状）；MCP 侧新增同名 admin 工具。
+- **graph-ui Access 页**：登录/登出/改密、我的知识图谱与密钥（创建/绑定/授权/撤销/重置/吊销，授权对话框列出部门/角色/用户目录）、系统管理（用户/角色/部门/绑定）。

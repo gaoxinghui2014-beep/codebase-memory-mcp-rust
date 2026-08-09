@@ -1,29 +1,132 @@
 @import "tailwindcss";
 
-@theme inline {
-  --color-background: #0a161a;
-  --color-foreground: #e0eded;
-  --color-card: #0e2028;
-  --color-card-foreground: #e0eded;
-  --color-popover: #0e2028;
-  --color-popover-foreground: #e0eded;
-  --color-primary: #1DA27E;
-  --color-primary-foreground: #0a161a;
-  --color-secondary: #0f1e24;
-  --color-secondary-foreground: #b0d4d4;
-  --color-muted: #0f1e24;
-  --color-muted-foreground: #6a9e9e;
-  --color-accent: #1C8585;
-  --color-accent-foreground: #e0eded;
-  --color-destructive: #e05252;
-  --color-destructive-foreground: #0a161a;
-  --color-border: #1a3a4030;
-  --color-input: #0c1c2260;
-  --color-ring: #1DA27E;
-  --radius: 0.75rem;
-  --color-sidebar: #0c1a20;
-  --font-sans: "Inter", system-ui, -apple-system, sans-serif;
+/* ═══════════════════════════════════════════════════════════════════════════
+ * Design tokens — Linear/testhub-inspired language (F1).
+ * Two themes via html[data-theme="light"|"dark"] (default dark, matching the
+ * graph 3D canvas); one accent via html[data-color-theme="emerald"|"indigo"].
+ * Values mirror testhub_platform_cnb/frontend (global.scss) for visual parity.
+ * ═══════════════════════════════════════════════════════════════════════════ */
+
+:root,
+:root[data-theme="dark"] {
+  --color-bg: #0b0f1a;
+  --color-surface: #121826;
+  --color-surface-muted: #1a2132;
+  --color-text: #e5e7eb;
+  --color-text-muted: #9ca3af;
+  --color-border: #2a3142;
+  --color-input: #1a2132;
+  --color-table-row-hover: #252d4b;
+  --color-sidebar: #0f172a;
+  --color-sidebar-text: #9ca3af;
+  --color-sidebar-item-hover: rgba(124, 124, 224, 0.10);
+  --color-sidebar-item-active: rgba(124, 124, 224, 0.20);
+  --color-header: rgba(15, 23, 42, 0.75);
+  --color-primary: #7c7ce0;
+  --color-primary-strong: #6b6bd6;
+  --color-primary-soft: #252d4b;
+  --color-primary-foreground: #0b0f1a;
+  --color-success: #34d399;
+  --color-success-soft: rgba(52, 211, 153, 0.14);
+  --color-warning: #fbbf24;
+  --color-warning-soft: rgba(251, 191, 36, 0.14);
+  --color-danger: #f87171;
+  --color-danger-soft: rgba(248, 113, 113, 0.14);
+  --color-info: #60a5fa;
+  --color-info-soft: rgba(96, 165, 250, 0.14);
+  --shadow-sm: 0 6px 16px rgba(0, 0, 0, 0.30);
+  --shadow-md: 0 14px 30px rgba(0, 0, 0, 0.40);
+}
+
+:root[data-theme="light"] {
+  --color-bg: #f5f6f8;
+  --color-surface: #ffffff;
+  --color-surface-muted: #f3f4f6;
+  --color-text: #18181b;
+  --color-text-muted: #6b7280;
+  --color-border: #e6e7ea;
+  --color-input: #ffffff;
+  --color-table-row-hover: #eef0ff;
+  --color-sidebar: #fafafa;
+  --color-sidebar-text: #52525b;
+  --color-sidebar-item-hover: rgba(91, 91, 214, 0.08);
+  --color-sidebar-item-active: rgba(91, 91, 214, 0.16);
+  --color-header: rgba(255, 255, 255, 0.85);
+  --color-primary: #5b5bd6;
+  --color-primary-strong: #4747c2;
+  --color-primary-soft: #eef0ff;
+  --color-primary-foreground: #ffffff;
+  --color-success: #22c55e;
+  --color-success-soft: #dcfce7;
+  --color-warning: #f59e0b;
+  --color-warning-soft: #fef3c7;
+  --color-danger: #ef4444;
+  --color-danger-soft: #fee2e2;
+  --color-info: #0ea5e9;
+  --color-info-soft: #e0f2fe;
+  --shadow-sm: 0 6px 16px rgba(31, 41, 55, 0.08);
+  --shadow-md: 0 14px 30px rgba(31, 41, 55, 0.12);
+}
+
+/* Emerald accent (default — continues the original #1DA27E teal identity). */
+:root[data-color-theme="emerald"][data-theme="dark"] {
+  --color-primary: #2dd4a7;
+  --color-primary-strong: #20c298;
+  --color-primary-soft: rgba(45, 212, 167, 0.16);
+  --color-primary-foreground: #06251c;
+  --color-sidebar-item-hover: rgba(45, 212, 167, 0.10);
+  --color-sidebar-item-active: rgba(45, 212, 167, 0.20);
+}
+:root[data-color-theme="emerald"][data-theme="light"] {
+  --color-primary: #10b981;
+  --color-primary-strong: #059669;
+  --color-primary-soft: #d1fae5;
+  --color-primary-foreground: #06251c;
+  --color-sidebar-item-hover: rgba(16, 185, 129, 0.10);
+  --color-sidebar-item-active: rgba(16, 185, 129, 0.18);
+}
+
+:root {
+  /* 4px grid spacing scale. */
+  --space-1: 4px;  --space-2: 8px;  --space-3: 12px; --space-4: 16px;
+  --space-5: 20px; --space-6: 24px; --space-7: 32px; --space-8: 40px;
+  --radius-sm: 8px; --radius-md: 12px; --radius-lg: 16px;
+  --font-sans: "Plus Jakarta Sans", "Inter", system-ui, -apple-system, sans-serif;
+  --font-display: "Sora", "Plus Jakarta Sans", system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  --transition-base: 150ms cubic-bezier(0.25, 0.46, 0.45, 0.94);
+  --focus-ring: 0 0 0 3px var(--color-primary-soft);
+}
+
+/* Tailwind 4 maps the semantic classes below to these CSS variables. */
+@theme inline {
+  --color-background: var(--color-bg);
+  --color-foreground: var(--color-text);
+  --color-card: var(--color-surface);
+  --color-card-foreground: var(--color-text);
+  --color-popover: var(--color-surface);
+  --color-popover-foreground: var(--color-text);
+  --color-primary: var(--color-primary);
+  --color-primary-foreground: var(--color-primary-foreground);
+  --color-secondary: var(--color-surface-muted);
+  --color-secondary-foreground: var(--color-text);
+  --color-muted: var(--color-surface-muted);
+  --color-muted-foreground: var(--color-text-muted);
+  --color-accent: var(--color-primary-strong);
+  --color-accent-foreground: var(--color-text);
+  --color-destructive: var(--color-danger);
+  --color-destructive-foreground: #ffffff;
+  --color-border: var(--color-border);
+  --color-input: var(--color-input);
+  --color-ring: var(--color-primary);
+  --color-sidebar: var(--color-sidebar);
+  --color-success: var(--color-success);
+  --color-warning: var(--color-warning);
+  --color-danger: var(--color-danger);
+  --color-info: var(--color-info);
+  --radius: var(--radius-md);
+  --font-sans: var(--font-sans);
+  --font-mono: var(--font-mono);
 }
 
 html, body, #root {
@@ -38,17 +141,32 @@ html, body, #root {
   -moz-osx-font-smoothing: grayscale;
 }
 
-/* ── Graph loading constellation ─────────────────────────────── */
+/* Inputs/buttons adopt the focus ring (testhub style). */
+input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+/* Slim scrollbar (testhub style). */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-border) transparent;
+}
+*::-webkit-scrollbar { width: 6px; height: 6px; }
+*::-webkit-scrollbar-thumb { background: var(--color-border); border-radius: 3px; }
+*::-webkit-scrollbar-track { background: transparent; }
+
+/* ── Graph loading constellation (unchanged) ─────────────────────────────── */
 
 .graph-loader-node {
-  fill: #22d3ee;
+  fill: var(--color-primary);
   animation: graph-loader-pulse 2.1s ease-in-out infinite;
   transform-box: fill-box;
   transform-origin: center;
 }
 
 .graph-loader-edge {
-  stroke: #22d3ee;
+  stroke: var(--color-primary);
   stroke-opacity: 0.35;
   stroke-width: 1.2;
   stroke-dasharray: 90;

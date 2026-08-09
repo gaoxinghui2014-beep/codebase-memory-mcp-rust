@@ -11,7 +11,7 @@ use crate::prompts;
 use crate::protocol;
 use crate::result::{self, ToolResult};
 use crate::schema;
-use cbm_admin::{AdminDb, Tenant};
+use cbm_admin::AdminDb;
 use cbm_core::store::Store;
 use cbm_pipeline::pipeline::{self, IndexMode, PipelineOptions};
 use serde_json::{json, Value};
@@ -185,8 +185,26 @@ fn dispatch_with_admin(admin: &AdminDb, name: &str, args: &Value) -> ToolResult 
         return dispatch_admin_tool(admin, name, args);
     }
 
-    // Tenant resolution for data tools.
-    let (tenant, args) = match auth::resolve_tenant(admin, args) {
+    // Creating a knowledge graph (index_repository) is an OPEN operation:
+    // access_key controls *reading/searching* an existing graph, not the
+    // ability to build a new one. With no credentials presented, index runs
+    // without auth (the resulting project has no owner/department until
+    // someone binds it); with credentials, the presenter path below validates
+    // them and attributes the project.
+    let no_credentials = arg_str(args, "access_key").is_none() && arg_str(args, "user_token").is_none();
+    if name == "index_repository" && no_credentials {
+        let result = tool_index_repository(args);
+        if !result.is_error {
+            tracing::info!(
+                "index_repository ran in open mode — the project is unowned until \
+                 bound to a department or re-indexed by a logged-in user"
+            );
+        }
+        return result;
+    }
+
+    // Presenter resolution for data tools (access_key + optional user_token).
+    let (presenter, args) = match auth::resolve_presenter(admin, args, None) {
         Ok(v) => v,
         Err(e) => return e,
     };
@@ -194,30 +212,41 @@ fn dispatch_with_admin(admin: &AdminDb, name: &str, args: &Value) -> ToolResult 
     // Project-scoped enforcement (list_projects is filtered instead).
     if name != "list_projects" {
         if let Some(project) = get_project(&args) {
-            if let Some(t) = &tenant {
-                if let Err(e) = auth::check_project_access(admin, t, &project) {
-                    return e;
-                }
+            if let Err(e) = auth::check_project_access(admin, &presenter, &project) {
+                return e;
             }
         }
     }
 
     match name {
-        "list_projects" => tool_list_projects(admin, &args, tenant.as_ref()),
+        "list_projects" => tool_list_projects(admin, &args, &presenter),
         "index_repository" => {
             let result = tool_index_repository(&args);
-            // Bind the indexed project to the tenant's department so it becomes
-            // visible to that department's keys.
+            // Bind the indexed project: personal keys → owner attribution;
+            // department keys → department binding (existing behaviour).
             if !result.is_error {
-                if let Some(t) = &tenant {
-                    if let Some(project) = result
-                        .structured_content
-                        .get("project")
-                        .and_then(|v| v.as_str())
+                if let Some(project) = result
+                    .structured_content
+                    .get("project")
+                    .and_then(|v| v.as_str())
+                {
+                    let repo_path = arg_str(&args, "repo_path").unwrap_or("");
+                    if let Some(owner) = presenter
+                        .user
+                        .as_ref()
+                        .map(|u| u.id)
+                        .or(presenter.key.as_ref().and_then(|k| k.owner_user_id))
                     {
-                        let repo_path = arg_str(&args, "repo_path").unwrap_or("");
+                        if let Err(e) = admin.register_user_repository(owner, project, repo_path) {
+                            tracing::warn!(
+                                project,
+                                error = %e,
+                                "failed to register user repository"
+                            );
+                        }
+                    } else if let Some(dept) = &presenter.department {
                         if let Err(e) =
-                            admin.register_repository(t.department_id, project, repo_path)
+                            admin.register_repository(dept.department_id, project, repo_path)
                         {
                             tracing::warn!(
                                 project,
@@ -250,6 +279,19 @@ fn dispatch_with_admin(admin: &AdminDb, name: &str, args: &Value) -> ToolResult 
 }
 
 /// The original 15-way data-tool dispatch (minus the special-cased tools).
+/// Dispatch a data tool **without** presenter/auth resolution (V1.4).
+///
+/// Used by the versioned REST surface (`/api/v1`) where the caller (a
+/// registered app) has already been authenticated, scope-checked and
+/// project-range-checked by the HTTP layer. Admin tools and index_repository
+/// are refused here — `/api/v1` only exposes read/search/query data tools.
+pub fn call_data_tool_unchecked(name: &str, args: &Value) -> ToolResult {
+    if schema::is_admin_tool(name) || name == "index_repository" || name == "delete_project" {
+        return ToolResult::err(format!("tool '{name}' is not exposed on /api/v1"));
+    }
+    dispatch_data_tool(name, args)
+}
+
 fn dispatch_data_tool(name: &str, args: &Value) -> ToolResult {
     match name {
         "search_graph" => tool_search_graph(args),
@@ -283,7 +325,337 @@ fn dispatch_admin_tool(admin: &AdminDb, name: &str, args: &Value) -> ToolResult 
         "admin_revoke_key" => tool_admin_revoke_key(admin, args),
         "admin_bind_project" => tool_admin_bind_project(admin, args),
         "admin_list_projects" => tool_admin_list_projects(admin),
+        "admin_create_user" => tool_admin_create_user(admin, args),
+        "admin_list_users" => tool_admin_list_users(admin),
+        "admin_delete_user" => tool_admin_delete_user(admin, args),
+        "admin_create_role" => tool_admin_create_role(admin, args),
+        "admin_list_roles" => tool_admin_list_roles(admin),
+        "admin_delete_role" => tool_admin_delete_role(admin, args),
+        "admin_set_user_roles" => tool_admin_set_user_roles(admin, args),
+        "admin_create_workspace" => tool_admin_create_workspace(admin, args),
+        "admin_list_workspaces" => tool_admin_list_workspaces(admin, args),
+        "admin_workspace_members_add" => tool_admin_workspace_members_add(admin, args),
+        "admin_workspace_members_remove" => tool_admin_workspace_members_remove(admin, args),
+        "admin_department_set_managers" => tool_admin_department_set_managers(admin, args),
+        "admin_department_list_managers" => tool_admin_department_list_managers(admin, args),
+        "admin_create_invitation" => tool_admin_create_invitation(admin, args),
+        "admin_list_invitations" => tool_admin_list_invitations(admin),
+        "admin_set_user_status" => tool_admin_set_user_status(admin, args),
+        "admin_create_app" => tool_admin_create_app(admin, args),
+        "admin_list_apps" => tool_admin_list_apps(admin),
+        "admin_revoke_app" => tool_admin_revoke_app(admin, args),
         _ => ToolResult::err(format!("unknown admin tool: {}", name)),
+    }
+}
+
+// ── user & role admin tools ─────────────────────────────────────────────────
+
+fn tool_admin_create_user(admin: &AdminDb, args: &Value) -> ToolResult {
+    let username = arg_str(args, "username").unwrap_or("");
+    let password = arg_str(args, "password").unwrap_or("");
+    let display_name = arg_str(args, "display_name").unwrap_or("");
+    match admin.create_user(username, password, display_name) {
+        Ok(user) => ToolResult::ok(
+            json!({"status": "created", "user": user}).to_string(),
+        ),
+        Err(e) => ToolResult::err(
+            json!({"error": "create_user failed", "detail": e.to_string()}).to_string(),
+        ),
+    }
+}
+
+fn tool_admin_list_users(admin: &AdminDb) -> ToolResult {
+    match admin.list_users() {
+        Ok(users) => ToolResult::ok(json!({"count": users.len(), "users": users}).to_string()),
+        Err(e) => ToolResult::err(
+            json!({"error": "list_users failed", "detail": e.to_string()}).to_string(),
+        ),
+    }
+}
+
+fn tool_admin_delete_user(admin: &AdminDb, args: &Value) -> ToolResult {
+    let user_id = match args.get("user_id").and_then(|v| v.as_i64()) {
+        Some(id) => id,
+        None => return ToolResult::err(json!({"error": "user_id is required"}).to_string()),
+    };
+    match admin.delete_user(user_id) {
+        Ok(true) => ToolResult::ok(json!({"status": "deleted", "id": user_id}).to_string()),
+        Ok(false) => ToolResult::err(
+            json!({"error": "user not found", "user_id": user_id}).to_string(),
+        ),
+        Err(e) => ToolResult::err(
+            json!({"error": "delete_user failed", "detail": e.to_string()}).to_string(),
+        ),
+    }
+}
+
+fn tool_admin_create_role(admin: &AdminDb, args: &Value) -> ToolResult {
+    let name = arg_str(args, "name").unwrap_or("");
+    let description = arg_str(args, "description").unwrap_or("");
+    match admin.create_role(name, description) {
+        Ok(role) => ToolResult::ok(json!({"status": "created", "role": role}).to_string()),
+        Err(e) => ToolResult::err(
+            json!({"error": "create_role failed", "detail": e.to_string()}).to_string(),
+        ),
+    }
+}
+
+fn tool_admin_list_roles(admin: &AdminDb) -> ToolResult {
+    match admin.list_roles() {
+        Ok(roles) => ToolResult::ok(json!({"count": roles.len(), "roles": roles}).to_string()),
+        Err(e) => ToolResult::err(
+            json!({"error": "list_roles failed", "detail": e.to_string()}).to_string(),
+        ),
+    }
+}
+
+fn tool_admin_delete_role(admin: &AdminDb, args: &Value) -> ToolResult {
+    let role_id = match args.get("role_id").and_then(|v| v.as_i64()) {
+        Some(id) => id,
+        None => return ToolResult::err(json!({"error": "role_id is required"}).to_string()),
+    };
+    match admin.delete_role(role_id) {
+        Ok(true) => ToolResult::ok(json!({"status": "deleted", "id": role_id}).to_string()),
+        Ok(false) => ToolResult::err(
+            json!({"error": "role not found", "role_id": role_id}).to_string(),
+        ),
+        Err(e) => ToolResult::err(
+            json!({"error": "delete_role failed", "detail": e.to_string()}).to_string(),
+        ),
+    }
+}
+
+fn tool_admin_set_user_roles(admin: &AdminDb, args: &Value) -> ToolResult {
+    let user_id = match args.get("user_id").and_then(|v| v.as_i64()) {
+        Some(id) => id,
+        None => return ToolResult::err(json!({"error": "user_id is required"}).to_string()),
+    };
+    let role_ids: Vec<i64> = args
+        .get("role_ids")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+        .unwrap_or_default();
+    match admin.set_user_roles(user_id, &role_ids) {
+        Ok(()) => ToolResult::ok(json!({"status": "updated", "user_id": user_id}).to_string()),
+        Err(e) => ToolResult::err(
+            json!({"error": "set_user_roles failed", "detail": e.to_string()}).to_string(),
+        ),
+    }
+}
+
+// ── organization admin tools (workspaces & department managers, V1.1) ──────
+
+fn tool_admin_create_workspace(admin: &AdminDb, args: &Value) -> ToolResult {
+    let department_id = match args.get("department_id").and_then(|v| v.as_i64()) {
+        Some(id) => id,
+        None => return ToolResult::err(json!({"error": "department_id is required"}).to_string()),
+    };
+    let name = match arg_str(args, "name") {
+        Some(n) => n,
+        None => return ToolResult::err(json!({"error": "name is required"}).to_string()),
+    };
+    let description = arg_str(args, "description").unwrap_or("");
+    let created_by = match args.get("created_by").and_then(|v| v.as_i64()) {
+        Some(id) => id,
+        None => return ToolResult::err(json!({"error": "created_by is required"}).to_string()),
+    };
+    match admin.create_workspace(department_id, name, description, created_by) {
+        Ok(ws) => ToolResult::ok(json!({"status": "created", "workspace": ws}).to_string()),
+        Err(e) => ToolResult::err(
+            json!({"error": "create_workspace failed", "detail": e.to_string()}).to_string(),
+        ),
+    }
+}
+
+fn tool_admin_list_workspaces(admin: &AdminDb, args: &Value) -> ToolResult {
+    let department_id = args.get("department_id").and_then(|v| v.as_i64());
+    match admin.list_workspaces(department_id) {
+        Ok(workspaces) => {
+            ToolResult::ok(json!({"count": workspaces.len(), "workspaces": workspaces}).to_string())
+        }
+        Err(e) => ToolResult::err(
+            json!({"error": "list_workspaces failed", "detail": e.to_string()}).to_string(),
+        ),
+    }
+}
+
+fn tool_admin_workspace_members_add(admin: &AdminDb, args: &Value) -> ToolResult {
+    let workspace_id = match args.get("workspace_id").and_then(|v| v.as_i64()) {
+        Some(id) => id,
+        None => {
+            return ToolResult::err(json!({"error": "workspace_id is required"}).to_string())
+        }
+    };
+    let user_ids: Vec<i64> = args
+        .get("user_ids")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+        .unwrap_or_default();
+    if user_ids.is_empty() {
+        return ToolResult::err(json!({"error": "user_ids is required"}).to_string());
+    }
+    match admin.add_workspace_members(workspace_id, &user_ids, 0) {
+        Ok(added) => ToolResult::ok(json!({"status": "added", "added": added}).to_string()),
+        Err(e) => ToolResult::err(
+            json!({"error": "add_workspace_members failed", "detail": e.to_string()}).to_string(),
+        ),
+    }
+}
+
+fn tool_admin_workspace_members_remove(admin: &AdminDb, args: &Value) -> ToolResult {
+    let workspace_id = match args.get("workspace_id").and_then(|v| v.as_i64()) {
+        Some(id) => id,
+        None => {
+            return ToolResult::err(json!({"error": "workspace_id is required"}).to_string())
+        }
+    };
+    let user_id = match args.get("user_id").and_then(|v| v.as_i64()) {
+        Some(id) => id,
+        None => return ToolResult::err(json!({"error": "user_id is required"}).to_string()),
+    };
+    match admin.remove_workspace_member(workspace_id, user_id) {
+        Ok(true) => ToolResult::ok(json!({"status": "removed", "user_id": user_id}).to_string()),
+        Ok(false) => ToolResult::err(
+            json!({"error": "membership not found", "workspace_id": workspace_id, "user_id": user_id}).to_string(),
+        ),
+        Err(e) => ToolResult::err(
+            json!({"error": "remove_workspace_member failed", "detail": e.to_string()}).to_string(),
+        ),
+    }
+}
+
+fn tool_admin_department_set_managers(admin: &AdminDb, args: &Value) -> ToolResult {
+    let department_id = match args.get("department_id").and_then(|v| v.as_i64()) {
+        Some(id) => id,
+        None => {
+            return ToolResult::err(json!({"error": "department_id is required"}).to_string())
+        }
+    };
+    let user_ids: Vec<i64> = args
+        .get("user_ids")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+        .unwrap_or_default();
+    match admin.set_department_managers(department_id, &user_ids, 0) {
+        Ok(()) => ToolResult::ok(json!({"status": "updated", "department_id": department_id}).to_string()),
+        Err(e) => ToolResult::err(
+            json!({"error": "set_department_managers failed", "detail": e.to_string()}).to_string(),
+        ),
+    }
+}
+
+fn tool_admin_department_list_managers(admin: &AdminDb, args: &Value) -> ToolResult {
+    let department_id = match args.get("department_id").and_then(|v| v.as_i64()) {
+        Some(id) => id,
+        None => {
+            return ToolResult::err(json!({"error": "department_id is required"}).to_string())
+        }
+    };
+    match admin.department_managers(department_id) {
+        Ok(managers) => {
+            ToolResult::ok(json!({"count": managers.len(), "managers": managers}).to_string())
+        }
+        Err(e) => ToolResult::err(
+            json!({"error": "list_department_managers failed", "detail": e.to_string()}).to_string(),
+        ),
+    }
+}
+
+// ── invitation & account-status admin tools (V1.2) ─────────────────────────
+
+fn tool_admin_create_invitation(admin: &AdminDb, args: &Value) -> ToolResult {
+    let department_id = args.get("department_id").and_then(|v| v.as_i64());
+    let expires_in_days = args.get("expires_in_days").and_then(|v| v.as_u64()).map(|d| d as u32);
+    match admin.create_invitation(department_id, expires_in_days, 0) {
+        Ok(inv) => ToolResult::ok(
+            json!({
+                "status": "created",
+                "invitation": inv,
+                "message": "Share this code with the invitee — it is single-use."
+            })
+            .to_string(),
+        ),
+        Err(e) => ToolResult::err(
+            json!({"error": "create_invitation failed", "detail": e.to_string()}).to_string(),
+        ),
+    }
+}
+
+fn tool_admin_list_invitations(admin: &AdminDb) -> ToolResult {
+    match admin.list_invitations() {
+        Ok(invs) => ToolResult::ok(json!({"count": invs.len(), "invitations": invs}).to_string()),
+        Err(e) => ToolResult::err(
+            json!({"error": "list_invitations failed", "detail": e.to_string()}).to_string(),
+        ),
+    }
+}
+
+fn tool_admin_set_user_status(admin: &AdminDb, args: &Value) -> ToolResult {
+    let user_id = match args.get("user_id").and_then(|v| v.as_i64()) {
+        Some(id) => id,
+        None => return ToolResult::err(json!({"error": "user_id is required"}).to_string()),
+    };
+    let status = match arg_str(args, "status") {
+        Some(s) => s,
+        None => return ToolResult::err(json!({"error": "status is required"}).to_string()),
+    };
+    match admin.set_user_status(user_id, status) {
+        Ok(()) => ToolResult::ok(json!({"status": "updated", "user_id": user_id, "new_status": status}).to_string()),
+        Err(e) => ToolResult::err(
+            json!({"error": "set_user_status failed", "detail": e.to_string()}).to_string(),
+        ),
+    }
+}
+
+// ── app client admin tools (V1.4) ──────────────────────────────────────────
+
+fn tool_admin_create_app(admin: &AdminDb, args: &Value) -> ToolResult {
+    let name = match arg_str(args, "name") {
+        Some(n) => n,
+        None => return ToolResult::err(json!({"error": "name is required"}).to_string()),
+    };
+    let scopes: Vec<String> = args
+        .get("scopes")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    let owner_user_id = args.get("owner_user_id").and_then(|v| v.as_i64());
+    let department_id = args.get("department_id").and_then(|v| v.as_i64());
+    match admin.create_app(&name, &scopes, owner_user_id, department_id) {
+        Ok((app, plain)) => ToolResult::ok(
+            json!({
+                "app": app,
+                "api_key": plain,
+                "warning": "Store this key now — it is shown only once (only its SHA-256 hash is persisted)."
+            })
+            .to_string(),
+        ),
+        Err(e) => ToolResult::err(
+            json!({"error": "create_app failed", "detail": e.to_string()}).to_string(),
+        ),
+    }
+}
+
+fn tool_admin_list_apps(admin: &AdminDb) -> ToolResult {
+    match admin.list_apps() {
+        Ok(apps) => ToolResult::ok(json!({"count": apps.len(), "apps": apps}).to_string()),
+        Err(e) => ToolResult::err(
+            json!({"error": "list_apps failed", "detail": e.to_string()}).to_string(),
+        ),
+    }
+}
+
+fn tool_admin_revoke_app(admin: &AdminDb, args: &Value) -> ToolResult {
+    let app_id = match args.get("app_id").and_then(|v| v.as_i64()) {
+        Some(id) => id,
+        None => return ToolResult::err(json!({"error": "app_id is required"}).to_string()),
+    };
+    match admin.revoke_app(app_id) {
+        Ok(true) => ToolResult::ok(json!({"status": "revoked", "app_id": app_id}).to_string()),
+        Ok(false) => ToolResult::err(json!({"error": "app not found", "app_id": app_id}).to_string()),
+        Err(e) => ToolResult::err(
+            json!({"error": "revoke_app failed", "detail": e.to_string()}).to_string(),
+        ),
     }
 }
 
@@ -442,7 +814,7 @@ fn open_store(project: &str) -> Result<Store, ToolResult> {
     }
 }
 
-fn tool_list_projects(admin: &AdminDb, _args: &Value, tenant: Option<&Tenant>) -> ToolResult {
+fn tool_list_projects(admin: &AdminDb, _args: &Value, presenter: &cbm_admin::Presenter) -> ToolResult {
     let all_names = match Store::list_project_names_in_cache() {
         Ok(n) => n,
         Err(_) => {
@@ -455,16 +827,23 @@ fn tool_list_projects(admin: &AdminDb, _args: &Value, tenant: Option<&Tenant>) -
             )
         }
     };
-    // Tenant mode: only projects bound to the caller's department.
-    let names: Vec<String> = match tenant {
-        Some(t) => match admin.list_projects_for(t.department_id) {
+    // Personal key → only the key's bound projects; department key → the
+    // department's projects; open mode → everything.
+    let names: Vec<String> = if presenter.open_mode {
+        all_names
+    } else if presenter.key.as_ref().map(|k| k.owner_user_id.is_some()).unwrap_or(false) {
+        let bound: std::collections::HashSet<String> = presenter
+            .key
+            .as_ref()
+            .map(|k| k.projects.iter().cloned().collect())
+            .unwrap_or_default();
+        all_names.into_iter().filter(|n| bound.contains(n)).collect()
+    } else if let Some(dept) = &presenter.department {
+        match admin.list_projects_for(dept.department_id) {
             Ok(bound) => {
                 let bound: std::collections::HashSet<String> =
                     bound.into_iter().map(|r| r.project).collect();
-                all_names
-                    .into_iter()
-                    .filter(|n| bound.contains(n))
-                    .collect()
+                all_names.into_iter().filter(|n| bound.contains(n)).collect()
             }
             Err(e) => {
                 return ToolResult::err(
@@ -472,8 +851,9 @@ fn tool_list_projects(admin: &AdminDb, _args: &Value, tenant: Option<&Tenant>) -
                         .to_string(),
                 )
             }
-        },
-        None => all_names,
+        }
+    } else {
+        Vec::new()
     };
     let mut projects: Vec<Value> = Vec::new();
     for name in &names {
@@ -1517,6 +1897,7 @@ mod tests {
             db_url: url,
             auth_required,
             admin_api_key: admin_api_key.map(str::to_string),
+            self_register: true,
         })
         .expect("connect admin db")
     }
@@ -1525,13 +1906,73 @@ mod tests {
     fn tools_list_advertises_access_key_and_admin_tools() {
         let v = tools_list_result();
         let tools = v["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 15 + 7, "15 data + 7 admin tools");
+        assert_eq!(tools.len(), 15 + 26, "15 data + 26 admin tools");
         let search = tools
             .iter()
             .find(|t| t["name"] == "search_graph")
             .expect("search_graph present");
         assert_eq!(search["inputSchema"]["properties"]["access_key"]["type"], "string");
         assert!(tools.iter().any(|t| t["name"] == "admin_create_department"));
+    }
+
+    #[test]
+    fn workspace_admin_tools_flow() {
+        let admin = test_admin(true, None);
+        let mgr = admin.create_user("mgr", "password123", "Mgr").unwrap();
+        let member = admin.create_user("member", "password123", "Member").unwrap();
+        let outsider = admin.create_user("outsider", "password123", "Out").unwrap();
+        let (dept, _dept_key) = admin.create_department("研发部", "").unwrap();
+        let (other_dept, _) = admin.create_department("测试部", "").unwrap();
+        admin.set_user_department(mgr.id, Some(dept.id)).unwrap();
+        admin.set_user_department(member.id, Some(dept.id)).unwrap();
+        admin.set_user_department(outsider.id, Some(other_dept.id)).unwrap();
+
+        // Managers: replace set + list.
+        let r = dispatch_with_admin(
+            &admin,
+            "admin_department_set_managers",
+            &json!({"department_id": dept.id, "user_ids": [mgr.id]}),
+        );
+        assert!(!r.is_error, "{}", r.text);
+        let r = dispatch_with_admin(
+            &admin,
+            "admin_department_list_managers",
+            &json!({"department_id": dept.id}),
+        );
+        assert!(r.text.contains("mgr"), "{}", r.text);
+
+        // Create a workspace under the department.
+        let r = dispatch_with_admin(
+            &admin,
+            "admin_create_workspace",
+            &json!({"department_id": dept.id, "name": "平台组", "created_by": mgr.id}),
+        );
+        assert!(!r.is_error, "{}", r.text);
+        let ws_id = r.structured_content["workspace"]["id"].as_i64().unwrap();
+
+        // Members: same-department ok; cross-department rejected server-side.
+        let r = dispatch_with_admin(
+            &admin,
+            "admin_workspace_members_add",
+            &json!({"workspace_id": ws_id, "user_ids": [member.id]}),
+        );
+        assert!(!r.is_error, "{}", r.text);
+        let r = dispatch_with_admin(
+            &admin,
+            "admin_workspace_members_add",
+            &json!({"workspace_id": ws_id, "user_ids": [outsider.id]}),
+        );
+        assert!(r.is_error, "cross-department invite must be rejected");
+
+        // List + remove.
+        let r = dispatch_with_admin(&admin, "admin_list_workspaces", &json!({}));
+        assert!(r.text.contains("平台组"), "{}", r.text);
+        let r = dispatch_with_admin(
+            &admin,
+            "admin_workspace_members_remove",
+            &json!({"workspace_id": ws_id, "user_id": member.id}),
+        );
+        assert!(!r.is_error, "{}", r.text);
     }
 
     #[test]
@@ -1575,7 +2016,28 @@ mod tests {
             &json!({"project": "proj-x", "query": "login", "access_key": key_b}),
         );
         assert!(r.is_error);
-        assert!(r.text.contains("not bound to your department"), "{}", r.text);
+        assert!(r.text.contains("not accessible with the presented access_key"), "{}", r.text);
+    }
+
+    #[test]
+    fn index_repository_is_open_without_credentials() {
+        // access_key gates READING a graph, not creating one: under enforced
+        // auth, index_repository without any credentials runs (and fails on
+        // the bad path — but NOT with an auth error).
+        let admin = test_admin(true, None);
+        let r = dispatch_with_admin(
+            &admin,
+            "index_repository",
+            &json!({"repo_path": "C:/nonexistent/repo"}),
+        );
+        assert!(!r.text.contains("unauthorized"), "{}", r.text);
+        // A read tool without credentials is still rejected.
+        let read = dispatch_with_admin(
+            &admin,
+            "search_graph",
+            &json!({"project": "p", "query": "x"}),
+        );
+        assert!(read.is_error && read.text.contains("unauthorized"), "{}", read.text);
     }
 
     #[test]

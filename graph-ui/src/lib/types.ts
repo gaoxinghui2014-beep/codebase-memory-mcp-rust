@@ -80,7 +80,7 @@ export interface SchemaInfo {
   total_edges: number;
 }
 
-export type TabId = "graph" | "stats" | "control" | "access";
+export type TabId = "graph" | "stats" | "control" | "access" | "audit";
 
 export interface ProcessInfo {
   pid: number;

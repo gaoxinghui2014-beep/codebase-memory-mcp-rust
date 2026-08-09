@@ -77,9 +77,13 @@ fn finish_index_job(slot: u64, ok: bool, error: Option<String>) {
 
 /// `POST /api/index` — start a background `index_repository` job.
 /// Body: `{ "root_path": "...", "project_name": "..." }` (project_name optional).
+///
+/// Creating a knowledge graph is an **open** operation — no access_key/login
+/// required (access keys gate *reading* a graph, not building one). If the
+/// request carries `Authorization: Bearer` / `x-access-key`, they are passed
+/// through so the indexed project is attributed to that user/department.
 pub(crate) async fn handle_index(
     State(_state): State<Arc<AppState>>,
-    _t: tenant::Tenant,
     headers: HeaderMap,
     body: Bytes,
 ) -> Json<Value> {
@@ -102,7 +106,7 @@ pub(crate) async fn handle_index(
             args["name"] = json!(name.trim());
         }
     }
-    // Data tool: attach the caller's department access key (from headers).
+    // Optional credentials — attribution only, never a gate for creation.
     let args = inject_auth_headers(&headers, "index_repository", &args);
 
     let slot = add_index_job(root_path.to_string());

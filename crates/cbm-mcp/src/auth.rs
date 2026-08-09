@@ -1,15 +1,16 @@
-//! Department auth for MCP tool dispatch.
+//! Presenter auth for MCP tool dispatch.
 //!
-//! Every data tool call carries an `access_key` (injected by clients such as
-//! auto-sphere-agent-app). [`resolve_tenant`] validates it against the admin
-//! store and returns the bound department; project-scoped tools then check the
-//! project belongs to that department ([`check_project_access`]).
+//! Every data tool call carries an `access_key` (and optionally a `user_token`
+//! bearer session). [`resolve_presenter`] validates them against the admin
+//! store and returns the caller's identity + key scope; project-scoped tools
+//! then check the project is visible to that presenter
+//! ([`check_project_access`]).
 //!
 //! Admin tools are the exception: they *manage* tenants and are gated by
 //! `CBM_ADMIN_API_KEY` when configured ([`check_admin`]).
 
 use crate::result::ToolResult;
-use cbm_admin::{AdminDb, AdminError, Tenant};
+use cbm_admin::{AdminDb, AdminError, Presenter};
 use serde_json::{json, Value};
 
 /// Standard "unauthorized" tool result.
@@ -36,33 +37,50 @@ pub fn not_initialized_error() -> ToolResult {
     )
 }
 
-/// Extract `access_key` from the args, validate it and return the tenant.
+/// Extract `access_key` + `user_token` from the args, validate them and
+/// resolve the presenter.
 ///
-/// Returns `(tenant, args_without_access_key)`. Under `CBM_AUTH_REQUIRED=true`
-/// (default) a missing/invalid key is rejected; in open mode `None` means the
-/// call runs without a department bound.
-pub fn resolve_tenant(
+/// Returns `(presenter, args_without_auth_fields)`. Under `CBM_AUTH_REQUIRED`
+/// (default) a missing key is rejected; in open mode a bare call is allowed.
+pub fn resolve_presenter(
     admin: &AdminDb,
     args: &Value,
-) -> Result<(Option<Tenant>, Value), ToolResult> {
-    let key = args
+    declared_department: Option<i64>,
+) -> Result<(Presenter, Value), ToolResult> {
+    let access_key = args
         .get("access_key")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let user_token = args
+        .get("user_token")
         .and_then(|v| v.as_str())
         .map(str::to_string);
 
     let mut clean = args.clone();
     if let Some(obj) = clean.as_object_mut() {
         obj.remove("access_key");
+        obj.remove("user_token");
     }
 
-    match admin.resolve_tenant(key.as_deref()) {
-        Ok(tenant) => Ok((tenant, clean)),
+    match admin.resolve_presenter(access_key.as_deref(), user_token.as_deref(), declared_department)
+    {
+        Ok(presenter) => Ok((presenter, clean)),
         Err(AdminError::InvalidKey) => Err(unauthorized_error(
-            "missing or invalid access_key — obtain one via admin_create_department \
-             (or the graph-ui Access tab)",
+            "missing or invalid access_key (or a personal key used without logging in) — \
+             obtain one via your key management page, or ask an admin",
+        )),
+        Err(AdminError::InvalidToken) => Err(unauthorized_error(
+            "invalid or expired session token (user_token) — log in again",
         )),
         Err(AdminError::RevokedKey) => Err(unauthorized_error(
-            "access_key has been revoked — ask an admin to issue a new one",
+            "access_key has been revoked — ask its owner to issue a new one",
+        )),
+        Err(AdminError::ExpiredKey) => Err(unauthorized_error(
+            "access_key has expired — ask its owner to rotate/issue a new one",
+        )),
+        Err(AdminError::Unauthorized) => Err(unauthorized_error(
+            "this access_key is not authorized for you — ask its owner to share it \
+             (grant to your department / role / user)",
         )),
         Err(AdminError::NotInitialized) => Err(not_initialized_error()),
         Err(e) => Err(ToolResult::err(
@@ -71,18 +89,19 @@ pub fn resolve_tenant(
     }
 }
 
-/// Reject if the project is not bound to the tenant's department.
+/// Reject if the project is not visible to the presenter (personal-key scope
+/// or department binding).
 pub fn check_project_access(
     admin: &AdminDb,
-    tenant: &Tenant,
+    presenter: &Presenter,
     project: &str,
 ) -> Result<(), ToolResult> {
-    match admin.can_access_project(project, tenant) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(unauthorized_error(&format!(
-            "project '{project}' is not bound to your department (department {}) — \
-             ask an admin to bind it via admin_bind_project",
-            tenant.department_id
+    match admin.authorize_project(presenter, project) {
+        Ok(()) => Ok(()),
+        Err(AdminError::Unauthorized) => Err(unauthorized_error(&format!(
+            "project '{project}' is not accessible with the presented access_key \
+             (not in the key's bound projects / not in your department) — ask the key owner \
+             to bind it or share it with you"
         ))),
         Err(e) => Err(ToolResult::err(
             json!({"error": "project access check failed", "detail": e.to_string()}).to_string(),

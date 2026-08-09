@@ -10,7 +10,7 @@ use crate::keys;
 use crate::runtime::run_async;
 use crate::Config;
 use db_compat_sdk::prelude::*;
-use db_compat_sdk::{DatabaseClient, SdkError};
+use db_compat_sdk::{DatabaseClient, DatabaseType};
 use sea_orm::ActiveValue::Set;
 use sea_orm::{QueryFilter, QueryOrder};
 use std::collections::HashMap;
@@ -33,23 +33,29 @@ pub enum AdminError {
     InvalidKey,
     #[error("access key revoked")]
     RevokedKey,
+    #[error("access key expired")]
+    ExpiredKey,
+    #[error("account pending approval")]
+    AccountPending,
+    #[error("account disabled")]
+    AccountDisabled,
+    #[error("invalid or expired session token")]
+    InvalidToken,
     #[error("name already exists")]
     Duplicate,
-    #[error("admin key required")]
+    #[error("unauthorized")]
     Unauthorized,
+    #[error("admin key required")]
+    AdminKeyRequired,
     #[error("admin store not initialised")]
     NotInitialized,
     #[error("database error: {0}")]
     Db(String),
+    #[error("{0}")]
+    Other(String),
 }
 
 pub type AdminResult<T> = Result<T, AdminError>;
-
-impl From<SdkError> for AdminError {
-    fn from(e: SdkError) -> Self {
-        AdminError::Db(e.to_string())
-    }
-}
 
 /// Department summary for admin listings (key_count included).
 #[derive(Debug, Clone, serde::Serialize)]
@@ -65,18 +71,19 @@ pub struct DeptSummary {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct KeySummary {
     pub id: i64,
-    pub department_id: i64,
+    pub department_id: Option<i64>,
     pub key_prefix: String,
     pub created_at: DateTimeWithTimeZone,
     pub last_used_at: Option<DateTimeWithTimeZone>,
     pub revoked: bool,
+    pub expires_at: Option<DateTimeWithTimeZone>,
 }
 
 /// Repository (project→department) summary.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RepoSummary {
     pub project: String,
-    pub department_id: i64,
+    pub department_id: Option<i64>,
     pub root_path: String,
     pub indexed_at: Option<DateTimeWithTimeZone>,
 }
@@ -93,7 +100,7 @@ const AUTH_CACHE_TTL: Duration = Duration::from_secs(60);
 /// Process-wide admin DB facade.
 #[derive(Clone)]
 pub struct AdminDb {
-    client: Arc<DatabaseClient>,
+    pub(crate) client: Arc<DatabaseClient>,
     /// key_hash → cached tenant.
     auth_cache: Arc<Mutex<HashMap<String, CachedTenant>>>,
     /// Effective env config (auth enforcement + admin key).
@@ -114,7 +121,7 @@ impl AdminDb {
                 .await
             }
         })
-        .map_err(AdminError::from)?;
+        .map_err(|e| AdminError::Db(e.to_string()))?;
         let db = AdminDb {
             client: Arc::new(client),
             auth_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -124,7 +131,11 @@ impl AdminDb {
         Ok(db)
     }
 
-    /// Idempotent schema creation (sqlite/mysql/pg compatible).
+    /// Idempotent schema creation + evolution (sqlite/mysql/pg compatible).
+    ///
+    /// Creates the 13 tables from the entities, adds the newer nullable columns
+    /// to legacy tables, and relaxes `department_id` to NULL for personal
+    /// keys/projects (SQLite needs a table rebuild; MySQL/PG alter in place).
     fn ensure_schema(&self) -> AdminResult<()> {
         run_async({
             let client = Arc::clone(&self.client);
@@ -134,22 +145,63 @@ impl AdminDb {
                 let backend = db.get_database_backend();
                 let schema = sea_orm::Schema::new(backend);
 
-                for table in ["departments", "access_keys", "repositories"] {
+                // 1. Create missing tables (all 15).
+                for (table, entity) in [
+                    ("departments", 0usize),
+                    ("access_keys", 1),
+                    ("repositories", 2),
+                    ("users", 3),
+                    ("user_sessions", 4),
+                    ("roles", 5),
+                    ("user_roles", 6),
+                    ("key_projects", 7),
+                    ("key_grants", 8),
+                    ("workspaces", 9),
+                    ("workspace_members", 10),
+                    ("department_managers", 11),
+                    ("invitations", 12),
+                    ("audit_logs", 13),
+                    ("app_clients", 14),
+                ] {
                     if db_compat_sdk::migration::table_exists(db, db_type, table)
                         .await
                         .map_err(|e| AdminError::Db(e.to_string()))?
                     {
                         continue;
                     }
-                    let stmt = match table {
-                        "departments" => schema.create_table_from_entity(departments::Entity),
-                        "access_keys" => schema.create_table_from_entity(access_keys::Entity),
-                        _ => schema.create_table_from_entity(repositories::Entity),
+                    let stmt = match entity {
+                        0 => schema.create_table_from_entity(departments::Entity),
+                        1 => schema.create_table_from_entity(access_keys::Entity),
+                        2 => schema.create_table_from_entity(repositories::Entity),
+                        3 => schema.create_table_from_entity(crate::entities::users::Entity),
+                        4 => schema.create_table_from_entity(crate::entities::user_sessions::Entity),
+                        5 => schema.create_table_from_entity(crate::entities::roles::Entity),
+                        6 => schema.create_table_from_entity(crate::entities::user_roles::Entity),
+                        7 => schema.create_table_from_entity(crate::entities::key_projects::Entity),
+                        8 => schema.create_table_from_entity(crate::entities::key_grants::Entity),
+                        9 => schema.create_table_from_entity(crate::entities::workspaces::Entity),
+                        10 => schema.create_table_from_entity(crate::entities::workspace_members::Entity),
+                        11 => schema.create_table_from_entity(crate::entities::department_managers::Entity),
+                        12 => schema.create_table_from_entity(crate::entities::invitations::Entity),
+                        13 => schema.create_table_from_entity(crate::entities::audit_logs::Entity),
+                        _ => schema.create_table_from_entity(crate::entities::app_clients::Entity),
                     };
                     db.execute(backend.build(&stmt))
                         .await
                         .map_err(|e| AdminError::Db(e.to_string()))?;
                 }
+
+                // 2. Column evolution on legacy tables.
+                ensure_column(db, db_type, "repositories", "owner_user_id", "INTEGER").await?;
+                ensure_column(db, db_type, "access_keys", "owner_user_id", "INTEGER").await?;
+                ensure_column(db, db_type, "access_keys", "expires_at", "DATETIME").await?;
+                ensure_column(db, db_type, "users", "department_id", "INTEGER").await?;
+                ensure_column(db, db_type, "users", "status", "VARCHAR(16)").await?;
+                ensure_column(db, db_type, "users", "invited_code", "VARCHAR(64)").await?;
+                ensure_column(db, db_type, "users", "approved_by", "INTEGER").await?;
+                ensure_nullable(db, db_type, "access_keys", "department_id").await?;
+                ensure_nullable(db, db_type, "repositories", "department_id").await?;
+
                 Ok::<(), AdminError>(())
             }
         })
@@ -201,17 +253,22 @@ impl AdminDb {
         if key.revoked_at.is_some() {
             return Err(AdminError::RevokedKey);
         }
+        // Personal (user-owned) keys resolve through resolve_presenter — the
+        // legacy department path only serves department keys.
+        let Some(dept_id) = key.department_id else {
+            return Err(AdminError::InvalidKey);
+        };
 
         let dept = run_async({
             let client = Arc::clone(&self.client);
             async move {
-                departments::Entity::find_by_id(key.department_id)
+                departments::Entity::find_by_id(dept_id)
                     .one(client.connection())
                     .await
             }
         })
         .map_err(|e| AdminError::Db(e.to_string()))?
-        .ok_or_else(|| AdminError::NotFound(format!("department {}", key.department_id)))?;
+        .ok_or_else(|| AdminError::NotFound(format!("department {dept_id}")))?;
 
         // 3. Best-effort last_used update.
         run_async({
@@ -273,7 +330,8 @@ impl AdminDb {
 
                 let plain = keys::generate();
                 access_keys::ActiveModel {
-                    department_id: Set(dept.id),
+                    department_id: Set(Some(dept.id)),
+                    owner_user_id: Set(None),
                     key_prefix: Set(keys::display_prefix(&plain)),
                     key_hash: Set(keys::hash(&plain)),
                     created_at: Set(now_utc()),
@@ -350,6 +408,7 @@ impl AdminDb {
                         created_at: k.created_at,
                         last_used_at: k.last_used_at,
                         revoked: k.revoked_at.is_some(),
+                        expires_at: k.expires_at,
                     })
                     .collect())
             }
@@ -367,7 +426,7 @@ impl AdminDb {
                     .one(db)
                     .await
                     .map_err(|e| AdminError::Db(e.to_string()))?
-                    .filter(|k| k.department_id == department_id)
+                    .filter(|k| k.department_id == Some(department_id))
                     .ok_or_else(|| AdminError::NotFound(format!("key {key_id}")))?;
 
                 let mut active: access_keys::ActiveModel = key.into();
@@ -379,7 +438,8 @@ impl AdminDb {
 
                 let plain = keys::generate();
                 access_keys::ActiveModel {
-                    department_id: Set(department_id),
+                    department_id: Set(Some(department_id)),
+                    owner_user_id: Set(None),
                     key_prefix: Set(keys::display_prefix(&plain)),
                     key_hash: Set(keys::hash(&plain)),
                     created_at: Set(now_utc()),
@@ -407,7 +467,7 @@ impl AdminDb {
                     .one(db)
                     .await
                     .map_err(|e| AdminError::Db(e.to_string()))?
-                    .filter(|k| k.department_id == department_id)
+                    .filter(|k| k.department_id == Some(department_id))
                     .ok_or_else(|| AdminError::NotFound(format!("key {key_id}")))?;
                 let mut active: access_keys::ActiveModel = key.into();
                 active.revoked_at = Set(Some(now_utc()));
@@ -448,7 +508,7 @@ impl AdminDb {
                     .map_err(|e| AdminError::Db(e.to_string()))?;
                 if let Some(repo) = existing {
                     let mut active: repositories::ActiveModel = repo.into();
-                    active.department_id = Set(department_id);
+                    active.department_id = Set(Some(department_id));
                     active.root_path = Set(root_path);
                     active
                         .update(db)
@@ -457,7 +517,8 @@ impl AdminDb {
                 } else {
                     repositories::ActiveModel {
                         project: Set(project),
-                        department_id: Set(department_id),
+                        department_id: Set(Some(department_id)),
+                        owner_user_id: Set(None),
                         root_path: Set(root_path),
                         indexed_at: Set(Some(now_utc())),
                         created_at: Set(now_utc()),
@@ -482,7 +543,7 @@ impl AdminDb {
                     .one(client.connection())
                     .await
                     .map_err(|e| AdminError::Db(e.to_string()))?;
-                Ok(repo.map(|r| r.department_id))
+                Ok(repo.and_then(|r| r.department_id))
             }
         })
     }
@@ -578,6 +639,173 @@ fn ensure_sqlite_parent_dir(db_url: &str) -> AdminResult<()> {
     Ok(())
 }
 
+/// Add a nullable column to a table if it does not exist (all backends).
+async fn ensure_column(
+    db: &sea_orm::DatabaseConnection,
+    db_type: DatabaseType,
+    table: &str,
+    column: &str,
+    col_type: &str,
+) -> Result<(), AdminError> {
+    let cols = db_compat_sdk::migration::get_table_columns(db, db_type, table)
+        .await
+        .map_err(|e| AdminError::Db(e.to_string()))?;
+    if cols.iter().any(|c| c.eq_ignore_ascii_case(column)) {
+        return Ok(());
+    }
+    let sql = match db_type {
+        DatabaseType::Sqlite => format!("ALTER TABLE `{table}` ADD COLUMN `{column}` {col_type}"),
+        DatabaseType::Mysql => format!("ALTER TABLE `{table}` ADD COLUMN `{column}` {col_type} NULL"),
+        DatabaseType::Postgres => format!("ALTER TABLE \"{table}\" ADD COLUMN \"{column}\" {col_type}"),
+    };
+    db.execute(sea_orm::Statement::from_string(db.get_database_backend(), sql))
+        .await
+        .map_err(|e| AdminError::Db(e.to_string()))?;
+    Ok(())
+}
+
+/// Relax a NOT NULL column to nullable (personal keys/projects have no
+/// department). SQLite rebuilds the table (it cannot alter nullability in
+/// place); MySQL/PG alter in place.
+async fn ensure_nullable(
+    db: &sea_orm::DatabaseConnection,
+    db_type: DatabaseType,
+    table: &str,
+    column: &str,
+) -> Result<(), AdminError> {
+    if !column_not_null(db, db_type, table, column).await? {
+        return Ok(());
+    }
+    match db_type {
+        DatabaseType::Mysql => {
+            let sql = format!("ALTER TABLE `{table}` MODIFY `{column}` BIGINT NULL");
+            db.execute(sea_orm::Statement::from_string(db.get_database_backend(), sql))
+                .await
+                .map_err(|e| AdminError::Db(e.to_string()))?;
+        }
+        DatabaseType::Postgres => {
+            let sql = format!("ALTER TABLE \"{table}\" ALTER COLUMN \"{column}\" DROP NOT NULL");
+            db.execute(sea_orm::Statement::from_string(db.get_database_backend(), sql))
+                .await
+                .map_err(|e| AdminError::Db(e.to_string()))?;
+        }
+        DatabaseType::Sqlite => {
+            rebuild_sqlite_table(db, table).await?;
+        }
+    }
+    Ok(())
+}
+
+/// SQLite: `department_id` NOT NULL legacy tables get rebuilt with the new
+/// nullable schema (copy rows, swap tables). Runs at most once per DB.
+async fn rebuild_sqlite_table(
+    db: &sea_orm::DatabaseConnection,
+    table: &str,
+) -> Result<(), AdminError> {
+    let (create_new, copy_from, copy_cols) = match table {
+        "access_keys" => (
+            "CREATE TABLE access_keys_new (
+                id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+                department_id BIGINT,
+                owner_user_id BIGINT,
+                key_prefix VARCHAR NOT NULL,
+                key_hash VARCHAR NOT NULL,
+                created_at TEXT NOT NULL,
+                last_used_at TEXT,
+                revoked_at TEXT,
+                expires_at TEXT
+            )",
+            "INSERT INTO access_keys_new (id, department_id, owner_user_id, key_prefix, key_hash, created_at, last_used_at, revoked_at, expires_at)
+             SELECT id, department_id, NULL, key_prefix, key_hash, created_at, last_used_at, revoked_at, expires_at FROM access_keys",
+            "",
+        ),
+        "repositories" => (
+            "CREATE TABLE repositories_new (
+                project VARCHAR NOT NULL PRIMARY KEY,
+                department_id BIGINT,
+                root_path VARCHAR NOT NULL DEFAULT '',
+                owner_user_id BIGINT,
+                indexed_at TEXT,
+                created_at TEXT NOT NULL
+            )",
+            "INSERT INTO repositories_new (project, department_id, root_path, owner_user_id, indexed_at, created_at)
+             SELECT project, department_id, root_path, NULL, indexed_at, created_at FROM repositories",
+            "",
+        ),
+        _ => return Ok(()),
+    };
+    let _ = copy_cols;
+    let backend = db.get_database_backend();
+    let exec = |sql: &str| {
+        let stmt = sea_orm::Statement::from_string(backend, sql.to_string());
+        async move { db.execute(stmt).await.map_err(|e| AdminError::Db(e.to_string())) }
+    };
+    exec("PRAGMA foreign_keys = OFF;").await?;
+    exec(create_new).await?;
+    exec(copy_from).await?;
+    exec(&format!("DROP TABLE {table}")).await?;
+    exec(&format!("ALTER TABLE {table}_new RENAME TO {table}")).await?;
+    exec("PRAGMA foreign_keys = ON;").await?;
+    Ok(())
+}
+
+/// Whether a column is declared NOT NULL (per-backend introspection).
+async fn column_not_null(
+    db: &sea_orm::DatabaseConnection,
+    db_type: DatabaseType,
+    table: &str,
+    column: &str,
+) -> Result<bool, AdminError> {
+    let backend = db.get_database_backend();
+    match db_type {
+        DatabaseType::Sqlite => {
+            let rows = db
+                .query_all(sea_orm::Statement::from_string(
+                    backend,
+                    format!("PRAGMA table_info({table})"),
+                ))
+                .await
+                .map_err(|e| AdminError::Db(e.to_string()))?;
+            for row in rows {
+                let name: String = row.try_get_by_index(1).unwrap_or_default();
+                if name.eq_ignore_ascii_case(column) {
+                    let notnull: i64 = row.try_get_by_index(3).unwrap_or(0);
+                    return Ok(notnull != 0);
+                }
+            }
+            Ok(false)
+        }
+        DatabaseType::Mysql => {
+            let sql = format!(
+                "SELECT IS_NULLABLE FROM information_schema.columns \
+                 WHERE table_schema = DATABASE() AND table_name = '{table}' AND column_name = '{column}'"
+            );
+            let rows = db
+                .query_all(sea_orm::Statement::from_string(backend, sql))
+                .await
+                .map_err(|e| AdminError::Db(e.to_string()))?;
+            Ok(rows.first().map(|r| {
+                let v: String = r.try_get_by_index(0).unwrap_or_default();
+                v == "NO"
+            }).unwrap_or(false))
+        }
+        DatabaseType::Postgres => {
+            let sql = format!(
+                "SELECT is_nullable FROM information_schema.columns \
+                 WHERE table_schema = 'public' AND table_name = '{table}' AND column_name = '{column}'"
+            );
+            let rows = db
+                .query_all(sea_orm::Statement::from_string(backend, sql))
+                .await
+                .map_err(|e| AdminError::Db(e.to_string()))?;
+            Ok(rows.first().map(|r| {
+                let v: String = r.try_get_by_index(0).unwrap_or_default();
+                v == "NO"
+            }).unwrap_or(false))
+        }
+    }
+}
+
 // ── unit tests ─────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -594,6 +822,7 @@ mod tests {
             db_url: url,
             auth_required: true,
             admin_api_key: None,
+            self_register: true,
         })
         .expect("connect test db")
     }
@@ -646,6 +875,7 @@ mod tests {
             db_url: db.cfg.db_url.clone(),
             auth_required: false,
             admin_api_key: None,
+            self_register: true,
         })
         .unwrap();
         assert!(matches!(open.resolve_tenant(None), Ok(None)));
@@ -685,6 +915,7 @@ mod tests {
             db_url: url,
             auth_required: true,
             admin_api_key: Some("adm1n".into()),
+            self_register: true,
         })
         .unwrap();
         assert!(db.admin_ok(Some("adm1n")));

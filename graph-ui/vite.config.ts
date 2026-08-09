@@ -39,6 +39,7 @@ export default defineConfig({
   test: {
     environment: "jsdom",
     globals: true,
+    exclude: ["e2e/**", "node_modules/**"],
   },
   build: {
     outDir: "dist",
@@ -46,7 +47,11 @@ export default defineConfig({
     sourcemap: false,
     rollupOptions: {
       output: {
-        manualChunks: undefined,
+        // F4.2: three.js 3D 栈独立 chunk（首屏不加载，GraphTab lazy 时才拉取）。
+        manualChunks: {
+          "three-vendor": ["three", "three-stdlib", "@react-three/fiber", "@react-three/drei", "@react-three/postprocessing", "postprocessing"],
+          "vendor-react": ["react", "react-dom", "react-router-dom", "zustand"],
+        },
       },
     },
   },

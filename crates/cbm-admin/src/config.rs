@@ -5,6 +5,7 @@
 //! | `CBM_DB_URL` | `sqlite://<cache>/cbm_admin.db?mode=rwc` | relational DB for departments/keys |
 //! | `CBM_AUTH_REQUIRED` | `true` | enforce access_key on every tool call |
 //! | `CBM_ADMIN_API_KEY` | unset | key for admin operations (HTTP mode); unset = admin APIs refused on HTTP |
+//! | `CBM_SELF_REGISTER` | `true` | allow self-registration without an invitation code (V1.2); false = invitation only |
 //!
 //! The default `CBM_DB_URL` lands the admin DB next to the graph caches
 //! (`CBM_CACHE_DIR` or the default cache dir from `cbm-core`).
@@ -21,6 +22,10 @@ pub struct Config {
     pub auth_required: bool,
     /// Admin API key for department/key management over HTTP.
     pub admin_api_key: Option<String>,
+    /// When true (default), users may register without an invitation code
+    /// (status = pending until approved). When false, an invitation code is
+    /// required (registration lands directly as active).
+    pub self_register: bool,
 }
 
 impl Default for Config {
@@ -29,6 +34,7 @@ impl Default for Config {
             db_url: default_db_url(),
             auth_required: true,
             admin_api_key: None,
+            self_register: true,
         }
     }
 }
@@ -48,6 +54,9 @@ impl Config {
         cfg.admin_api_key = std::env::var("CBM_ADMIN_API_KEY")
             .ok()
             .filter(|k| !k.trim().is_empty());
+        if let Ok(v) = std::env::var("CBM_SELF_REGISTER") {
+            cfg.self_register = matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+        }
         cfg
     }
 

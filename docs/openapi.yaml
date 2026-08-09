@@ -1,0 +1,138 @@
+openapi: 3.0.3
+info:
+  title: codebase-memory-mcp Public API (v1)
+  version: "1.0.0"
+  description: |
+    Versioned REST surface for external applications. Authenticate every request
+    with a registered app key: header `x-api-key: cbm_app_…` or
+    `Authorization: Bearer cbm_app_…`. Register an app (and obtain its key) via
+    the admin endpoint `POST /api/admin/apps` (requires `CBM_ADMIN_API_KEY`).
+
+    Scopes (granted at registration, enforced per endpoint):
+      - `graph:read`   → list projects, index status, graph schema, layout
+      - `graph:search` → search_graph, search_code, get_code_snippet, trace_path
+      - `graph:query`  → query_graph (Cypher)
+servers:
+  - url: http://127.0.0.1:9749
+    description: Local single-instance deployment
+
+components:
+  securitySchemes:
+    AppKey:
+      type: apiKey
+      in: header
+      name: x-api-key
+      description: "Registered app key (cbm_app_…)."
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
+        required: { type: string, description: "scope required for tools that need one" }
+        held: { type: array, items: { type: string } }
+    Project:
+      type: object
+      properties:
+        name: { type: string }
+        root_path: { type: string }
+        nodes: { type: integer }
+        edges: { type: integer }
+    ProjectsResponse:
+      type: object
+      properties:
+        count: { type: integer }
+        projects: { type: array, items: { $ref: '#/components/schemas/Project' } }
+    ToolResult:
+      type: object
+      properties:
+        isError: { type: boolean }
+        result: { description: "Parsed tool output (object when the tool returns JSON, else a string)." }
+
+security:
+  - AppKey: []
+
+paths:
+  /api/v1/projects:
+    get:
+      tags: [projects]
+      summary: List projects in the app's range
+      description: Projects the app may access (its owner's personal graphs or its department's bound graphs) that are currently indexed.
+      security: [{ AppKey: [] }]
+      responses:
+        '200':
+          description: Project list
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProjectsResponse' }
+        '401': { description: Missing/invalid app key, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /api/v1/projects/{project}/status:
+    get:
+      tags: [projects]
+      summary: Index status (scope: graph:read)
+      parameters:
+        - { name: project, in: path, required: true, schema: { type: string } }
+      security: [{ AppKey: [] }]
+      responses:
+        '200': { description: Tool result, content: { application/json: { schema: { $ref: '#/components/schemas/ToolResult' } } } }
+        '403': { description: Insufficient scope / project out of range, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /api/v1/projects/{project}/search:
+    get:
+      tags: [search]
+      summary: Search the graph (scope: graph:search)
+      description: BM25 / name-pattern search. Pass `query` for natural-language search or `name_pattern` for regex.
+      parameters:
+        - { name: project, in: path, required: true, schema: { type: string } }
+        - { name: query, in: query, schema: { type: string }, description: Natural-language BM25 query }
+        - { name: name_pattern, in: query, schema: { type: string }, description: Regex on qualified name }
+        - { name: label, in: query, schema: { type: string }, description: "Node label filter (Function/Method/Class/...)" }
+        - { name: limit, in: query, schema: { type: integer, default: 50 } }
+        - { name: offset, in: query, schema: { type: integer, default: 0 } }
+      security: [{ AppKey: [] }]
+      responses:
+        '200': { description: Search results, content: { application/json: { schema: { $ref: '#/components/schemas/ToolResult' } } } }
+        '403': { description: Insufficient scope / project out of range, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /api/v1/projects/{project}/query:
+    post:
+      tags: [query]
+      summary: Cypher query (scope: graph:query)
+      parameters:
+        - { name: project, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [query]
+              properties:
+                query: { type: string, description: Cypher query }
+                max_rows: { type: integer }
+      security: [{ AppKey: [] }]
+      responses:
+        '200': { description: Query rows, content: { application/json: { schema: { $ref: '#/components/schemas/ToolResult' } } } }
+        '403': { description: Insufficient scope / project out of range, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+
+  /api/v1/projects/{project}/layout:
+    get:
+      tags: [layout]
+      summary: 3D graph layout (scope: graph:read)
+      parameters:
+        - { name: project, in: path, required: true, schema: { type: string } }
+        - { name: max_nodes, in: query, schema: { type: integer, default: 5000, maximum: 100000 } }
+      security: [{ AppKey: [] }]
+      responses:
+        '200':
+          description: Layout data
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  nodes: { type: array, items: { type: object } }
+                  edges: { type: array, items: { type: object } }
+                  total_nodes: { type: integer }
+        '403': { description: Insufficient scope / project out of range, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }

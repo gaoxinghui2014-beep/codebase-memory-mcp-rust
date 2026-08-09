@@ -19,12 +19,18 @@
 //! Usage: call [`init`] once at startup (any mode), then [`global`] returns the
 //! process-wide handle. If the DB is unavailable, auth checks fail **closed**.
 
+pub mod accounts;
+pub mod apps;
+pub mod audit;
 pub mod config;
 pub mod entities;
 pub mod keys;
 pub mod runtime;
 pub mod store;
 
+pub use accounts::{Directory, GrantInfo, KeyScope, PersonalKeyInfo, Presenter, RoleInfo, UserInfo};
+pub use apps::{AppInfo, AppScope};
+pub use audit::{AuditEntry, AuditFilter, AuditLogInfo};
 pub use config::Config;
 pub use store::{AdminDb, AdminError, AdminResult, Tenant};
 

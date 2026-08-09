@@ -695,6 +695,94 @@ impl AdminDb {
 
     // ── roles ───────────────────────────────────────────────────────────────
 
+    /// Built-in platform administrator role (超级用户).
+    pub const SUPERUSER_ROLE: &str = "superuser";
+
+    /// Ensure the built-in `superuser` role exists (idempotent). Called once
+    /// at store connect; never removed by role management.
+    pub fn ensure_superuser_role(&self) -> AdminResult<()> {
+        let exists = run_async({
+            let client = Arc::clone(&self.client);
+            async move {
+                roles::Entity::find()
+                    .filter(roles::Column::Name.eq(Self::SUPERUSER_ROLE))
+                    .one(client.connection())
+                    .await
+                    .map_err(|e| AdminError::Db(e.to_string()))
+            }
+        })?;
+        if exists.is_none() {
+            self.create_role(Self::SUPERUSER_ROLE, "平台超级用户 — 拥有全部管理权限（可经登录 Bearer 执行管理操作）")?;
+        }
+        Ok(())
+    }
+
+    /// Whether the user holds the `superuser` role (平台管理员账号).
+    pub fn is_superuser(&self, user_id: i64) -> AdminResult<bool> {
+        Ok(self
+            .user_roles(user_id)?
+            .iter()
+            .any(|r| r.name == Self::SUPERUSER_ROLE))
+    }
+
+    /// The id of the `superuser` role, if it exists.
+    fn superuser_role_id(&self) -> AdminResult<Option<i64>> {
+        run_async({
+            let client = Arc::clone(&self.client);
+            async move {
+                let role = roles::Entity::find()
+                    .filter(roles::Column::Name.eq(Self::SUPERUSER_ROLE))
+                    .one(client.connection())
+                    .await
+                    .map_err(|e| AdminError::Db(e.to_string()))?;
+                Ok(role.map(|r| r.id))
+            }
+        })
+    }
+
+    /// Look up a user by username.
+    fn find_user_by_username(&self, username: &str) -> AdminResult<Option<UserInfo>> {
+        run_async({
+            let client = Arc::clone(&self.client);
+            let username = username.trim().to_string();
+            async move {
+                users::Entity::find()
+                    .filter(users::Column::Username.eq(&username))
+                    .one(client.connection())
+                    .await
+                    .map_err(|e| AdminError::Db(e.to_string()))
+                    .map(|u| u.map(to_user_info))
+            }
+        })
+    }
+
+    /// Create a platform administrator account (超级用户). Idempotent:
+    ///   - the built-in `superuser` role is seeded first;
+    ///   - a missing account is created (Argon2id password, ≥ 8 chars);
+    ///   - an existing account is promoted by adding the role — its password
+    ///     is left untouched (reset via change_password).
+    pub fn create_superuser(
+        &self,
+        username: &str,
+        password: &str,
+        display_name: &str,
+    ) -> AdminResult<UserInfo> {
+        self.ensure_superuser_role()?;
+        let user = match self.find_user_by_username(username)? {
+            Some(u) => u,
+            None => self.create_user(username, password, display_name)?,
+        };
+        if !self.is_superuser(user.id)? {
+            let role_id = self
+                .superuser_role_id()?
+                .ok_or_else(|| AdminError::Other("superuser role missing".into()))?;
+            let mut ids: Vec<i64> = self.user_roles(user.id)?.into_iter().map(|r| r.id).collect();
+            ids.push(role_id);
+            self.set_user_roles(user.id, &ids)?;
+        }
+        Ok(user)
+    }
+
     pub fn create_role(&self, name: &str, description: &str) -> AdminResult<RoleInfo> {
         run_async({
             let client = Arc::clone(&self.client);
@@ -2140,7 +2228,7 @@ mod tests {
         let _ = db.create_department("Ops", "").unwrap();
         let dir = db.directory().unwrap();
         assert_eq!(dir.users.len(), 1);
-        assert_eq!(dir.roles.len(), 1);
+        assert_eq!(dir.roles.len(), 2); // seeded superuser + viewer
         assert_eq!(dir.departments.len(), 1);
         assert_eq!(dir.workspaces.len(), 0);
     }
@@ -2368,6 +2456,35 @@ mod tests {
             db.register("bogus", "password123", "B", Some("cbm_inv_deadbeef")),
             Err(AdminError::Other(_))
         ));
+    }
+
+    #[test]
+    fn superuser_role_and_account_lifecycle() {
+        let db = test_db();
+        // Built-in role is seeded at connect.
+        assert!(db.list_roles().unwrap().iter().any(|r| r.name == AdminDb::SUPERUSER_ROLE));
+        // Idempotent seed.
+        db.ensure_superuser_role().unwrap();
+        assert_eq!(db.list_roles().unwrap().iter().filter(|r| r.name == AdminDb::SUPERUSER_ROLE).count(), 1);
+
+        // Create a new superuser → has the role; can log in.
+        let su = db.create_superuser("root", "password123", "平台管理员").unwrap();
+        assert!(db.is_superuser(su.id).unwrap());
+        let (_, token) = db.login("root", "password123").unwrap();
+        assert!(db.verify_token(&token).is_ok());
+
+        // Promote an existing (non-superuser) account without touching its password.
+        let u = db.create_user("dev", "password123", "Dev").unwrap();
+        assert!(!db.is_superuser(u.id).unwrap());
+        let promoted = db.create_superuser("dev", "ignored-password", "").unwrap();
+        assert!(db.is_superuser(promoted.id).unwrap());
+        // Password unchanged — old one still works.
+        assert!(db.login("dev", "password123").is_ok());
+
+        // Re-running is idempotent (no duplicate role assignment).
+        db.create_superuser("dev", "x", "").unwrap();
+        assert!(db.is_superuser(promoted.id).unwrap());
+        assert_eq!(db.user_roles(promoted.id).unwrap().iter().filter(|r| r.name == AdminDb::SUPERUSER_ROLE).count(), 1);
     }
 
     // Silence the unused-import lint for Arc in helper fns above.

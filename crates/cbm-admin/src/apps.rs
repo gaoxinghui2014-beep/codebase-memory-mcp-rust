@@ -15,7 +15,7 @@
 use crate::entities::{app_clients, departments, repositories};
 use crate::keys;
 use crate::runtime::run_async;
-use crate::store::{AdminDb, AdminError, AdminResult, RepoSummary};
+use crate::store::{AdminDb, AdminError, AdminResult};
 use db_compat_sdk::prelude::*;
 use db_compat_sdk::types::now_utc;
 use sea_orm::ActiveValue::Set;

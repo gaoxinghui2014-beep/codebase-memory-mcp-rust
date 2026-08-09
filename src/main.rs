@@ -93,6 +93,72 @@ fn main() {
         ),
     }
 
+    // create-superuser: `codebase-memory-mcp create-superuser --username <u> --password <p> [--display-name <d>]`
+    // Creates (or promotes) a platform administrator account — the built-in
+    // `superuser` role grants full admin access via a normal login Bearer token.
+    if args.get(1).map(String::as_str) == Some("create-superuser") {
+        let mut username = "";
+        let mut password = "";
+        let mut display_name = "";
+        let mut i = 2;
+        while i < argc {
+            match args[i].as_str() {
+                "--username" | "-u" => {
+                    if i + 1 < argc {
+                        username = &args[i + 1];
+                    }
+                    i += 2;
+                }
+                "--password" | "-p" => {
+                    if i + 1 < argc {
+                        password = &args[i + 1];
+                    }
+                    i += 2;
+                }
+                "--display-name" | "-d" => {
+                    if i + 1 < argc {
+                        display_name = &args[i + 1];
+                    }
+                    i += 2;
+                }
+                _ => i += 1,
+            }
+        }
+        if username.is_empty() || password.is_empty() {
+            eprintln!(
+                "usage: codebase-memory-mcp create-superuser --username <u> --password <p> [--display-name <d>]"
+            );
+            std::process::exit(1);
+        }
+        match cbm_admin::global() {
+            Some(admin) => match admin.create_superuser(username, password, display_name) {
+                Ok(user) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "status": "ok",
+                            "user": user,
+                            "db_url": admin.cfg.db_url,
+                            "message": format!(
+                                "superuser account '{}' is ready — log in via /api/auth/login and use the Bearer token for all /api/admin/* calls (make sure your server uses the same CBM_DB_URL: {})",
+                                user.username, admin.cfg.db_url
+                            ),
+                        })
+                    );
+                }
+                Err(e) => {
+                    eprintln!("create-superuser failed: {}", e);
+                    std::process::exit(1);
+                }
+            },
+            None => {
+                eprintln!("admin store not initialised — check CBM_DB_URL");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     if explicit_cli {
         // CLI mode: `codebase-memory-mcp cli <tool> [--args-file <path>] [--flags...]`
         //
@@ -168,6 +234,7 @@ Usage:
   codebase-memory-mcp [--version] [--help]
   codebase-memory-mcp --ui=true [--port=9749] [--console-log=on|off]
   codebase-memory-mcp cli <tool> [--flags...]
+  codebase-memory-mcp create-superuser --username <u> --password <p> [--display-name <d>]
   codebase-memory-mcp install
   codebase-memory-mcp uninstall
   codebase-memory-mcp update
@@ -200,6 +267,12 @@ Bootstrap (first run):
 
 Subcommands:
   cli    One-shot tool invocation (same CLI API as C build)
+  create-superuser
+         Create (or promote) a platform administrator account. The built-in
+         `superuser` role unlocks every /api/admin/* endpoint via a normal
+         login Bearer token (no CBM_ADMIN_API_KEY needed).
+         Example: codebase-memory-mcp create-superuser --username admin \
+                  --password 'change-me' --display-name '平台管理员'
   install, uninstall, update, config  (not yet implemented)
 
 The --ui flag starts the HTTP server with the graph visualization UI.

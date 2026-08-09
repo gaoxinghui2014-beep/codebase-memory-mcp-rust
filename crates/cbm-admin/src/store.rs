@@ -128,6 +128,10 @@ impl AdminDb {
             cfg: Arc::new(cfg.clone()),
         };
         db.ensure_schema()?;
+        // Seed the built-in superuser role (idempotent).
+        if let Err(e) = db.ensure_superuser_role() {
+            tracing::warn!(target: "cbm_admin", error = %e, "could not seed built-in superuser role");
+        }
         Ok(db)
     }
 

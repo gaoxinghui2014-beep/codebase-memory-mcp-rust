@@ -68,10 +68,13 @@ export function dataHeaders(): Record<string, string> {
   return h;
 }
 
-/** Headers for admin endpoints (/api/admin/* and admin MCP tools). */
+/** Headers for admin endpoints (/api/admin/* and admin MCP tools).
+ * Carries x-admin-key when set, and always attaches the login Bearer token so
+ * a superuser account can call admin endpoints without the API key. */
 export function adminHeaders(): Record<string, string> {
   const s = loadSettings();
   const h: Record<string, string> = {};
   if (s.adminKey) h["x-admin-key"] = s.adminKey;
+  if (s.userToken) h["authorization"] = `Bearer ${s.userToken}`;
   return h;
 }

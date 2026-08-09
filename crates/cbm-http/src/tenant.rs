@@ -119,24 +119,39 @@ where
     }
 }
 
-/// Gate for `/api/admin/*`: requires `x-admin-key` AND `CBM_ADMIN_API_KEY`
-/// configured (refused entirely when unconfigured).
+/// Gate for `/api/admin/*`: accepts either a valid `x-admin-key` OR a logged-in
+/// `superuser` account (`Authorization: Bearer` + built-in superuser role).
 pub async fn require_admin(
     headers: &HeaderMap,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
     let admin = cbm_admin::global()
         .ok_or_else(|| err(StatusCode::SERVICE_UNAVAILABLE, "admin store not initialised"))?;
+
+    // 1. x-admin-key (CBM_ADMIN_API_KEY), when configured.
+    if admin.cfg.admin_api_key.is_some() {
+        let presented = headers.get("x-admin-key").and_then(|v| v.to_str().ok());
+        if admin.admin_ok(presented) {
+            return Ok(());
+        }
+    }
+
+    // 2. Bearer token of a superuser account (平台管理员账号).
+    if let Some(token) = bearer_token(headers) {
+        if let Ok(user) = admin.verify_token(&token) {
+            if admin.is_superuser(user.id).unwrap_or(false) {
+                return Ok(());
+            }
+        }
+    }
+
+    // 3. No valid admin credential → refuse.
     if admin.cfg.admin_api_key.is_none() {
         return Err(err(
             StatusCode::FORBIDDEN,
-            "admin API not enabled — set CBM_ADMIN_API_KEY and restart",
+            "admin API not enabled — set CBM_ADMIN_API_KEY (or log in with a superuser account) and retry",
         ));
     }
-    let presented = headers.get("x-admin-key").and_then(|v| v.to_str().ok());
-    if !admin.admin_ok(presented) {
-        return Err(err(StatusCode::UNAUTHORIZED, "invalid or missing x-admin-key"));
-    }
-    Ok(())
+    Err(err(StatusCode::UNAUTHORIZED, "invalid or missing admin credential (x-admin-key or superuser login)"))
 }
 
 /// Whether the request may access `project` under the resolved tenant.
